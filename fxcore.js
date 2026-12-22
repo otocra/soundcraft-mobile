@@ -86,6 +86,8 @@ function FxCoreFactory(G) {
           const v = x[i], o = b0 * v + z1;
           z1 = b1 * v - a1 * o + z2;
           z2 = b2 * v - a2 * o;
+          if (z1 > -1e-30 && z1 < 1e-30) z1 = 0;     // sc_dsp と同じ：とても小さい数は 0 に
+          if (z2 > -1e-30 && z2 < 1e-30) z2 = 0;
           x[i] = o;
         }
         z[k] = z1; z[k + 1] = z2;
@@ -312,9 +314,9 @@ function FxCoreFactory(G) {
         let s = this.pre[rd], sd = this.pre2[rd] * inG;
         if (freeze > 0.5) sd = 0;
         preW += 1; if (preW >= PL) preW = 0;
-        hpZ[0] = hpA * (hpZ[0] + s - hpZ[1]); hpZ[1] = s;
+        hpZ[0] = hpA * (hpZ[0] + s - hpZ[1]); if (hpZ[0] > -1e-30 && hpZ[0] < 1e-30) hpZ[0] = 0; hpZ[1] = s;
         const s2 = hpZ[0];
-        hpZ[2] = hpA * (hpZ[2] + s2 - hpZ[3]); hpZ[3] = s2;
+        hpZ[2] = hpA * (hpZ[2] + s2 - hpZ[3]); if (hpZ[2] > -1e-30 && hpZ[2] < 1e-30) hpZ[2] = 0; hpZ[3] = s2;
         s = hpZ[2] * inG;
         if (this.shAmt > 0) {
           this.shBuf[shPos] = i > 0 ? oL[i - 1] * 0.5 + oR[i - 1] * 0.5 : this.shBuf[((shPos - 1) % SL + SL) % SL];
@@ -336,7 +338,8 @@ function FxCoreFactory(G) {
         for (let a = 0; a < 6; a++) {
           const ln = this.apLen[a], buf = this.apBuf[a];
           let pp = this.apPos[a];
-          const dv = buf[pp], v = s + apG * dv;
+          const dv = buf[pp];
+          let v = s + apG * dv; if (v > -1e-30 && v < 1e-30) v = 0;
           buf[pp] = v; s = dv - apG * v;
           pp += 1; if (pp >= ln) pp = 0;
           this.apPos[a] = pp;
@@ -349,7 +352,10 @@ function FxCoreFactory(G) {
           let rp = this.pos[k] - d; while (rp < 0) rp += L;
           const i0 = Math.floor(rp), fr = rp - i0;
           let v = lines[k][i0 % L] * (1 - fr) + lines[k][(i0 + 1) % L] * fr;
-          if (freeze < 0.5) { this.lpZ[k] = (1 - this.lpA[k]) * v + this.lpA[k] * this.lpZ[k]; v = this.lpZ[k] * this.gains[k]; }
+          if (freeze < 0.5) {
+            let z = (1 - this.lpA[k]) * v + this.lpA[k] * this.lpZ[k]; if (z > -1e-30 && z < 1e-30) z = 0;
+            this.lpZ[k] = z; v = z * this.gains[k];
+          }
           fb[k] = v; ssum += v;
         }
         let ol = 0, or = 0;
@@ -361,7 +367,8 @@ function FxCoreFactory(G) {
         const hh = ssum * twoN;
         for (let k = 0; k < N; k++) {
           let w = this.pos[k];
-          lines[k][w] = fb[k] - hh + s + (k % 2 === 0 ? sd : -sd);
+          let lv = fb[k] - hh + s + (k % 2 === 0 ? sd : -sd); if (lv > -1e-30 && lv < 1e-30) lv = 0;
+          lines[k][w] = lv;
           w += 1; if (w >= L) w = 0;
           this.pos[k] = w;
         }

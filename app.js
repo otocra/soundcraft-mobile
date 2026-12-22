@@ -1,0 +1,801 @@
+/* Sound Craft Mobile（2026-12-22）：家の Sound Craft で書き出した「外出用」の zip を開き、
+   ミックスの続き（音量・PAN・ミュート・ソロ・マスター）をして、「家へ戻す」で小さな json を書き出す。
+   曲の音はこの端末の中だけで読み、どこにも送らない。 */
+"use strict";
+
+const APP_VERSION = "1.0";
+const RN = window.ReactNativeWebView || null;          // Android のアプリの中で動いているとき
+const FADER_TABLE = [[12, 1.0], [6, 0.9], [0, 0.76], [-5, 0.65], [-10, 0.54], [-20, 0.39], [-30, 0.27],
+                     [-40, 0.17], [-60, 0.06], [-90, 0.0]];
+const COLORS = ["#4FA3FF", "#56D38A", "#E6A23C", "#D86BD8", "#3DE3D3", "#FF6B6B", "#B58CFF", "#F2D24B"];
+
+function dbToPos(db) {
+  if (db >= 12) return 1;
+  for (let i = 0; i < FADER_TABLE.length - 1; i++) {
+    const [d1, p1] = FADER_TABLE[i], [d2, p2] = FADER_TABLE[i + 1];
+    if (d2 <= db && db <= d1) return p2 + (p1 - p2) * (db - d2) / (d1 - d2);
+  }
+  return 0;
+}
+function posToDb(pos) {
+  pos = Math.max(0, Math.min(1, pos));
+  for (let i = 0; i < FADER_TABLE.length - 1; i++) {
+    const [d1, p1] = FADER_TABLE[i], [d2, p2] = FADER_TABLE[i + 1];
+    if (p2 <= pos && pos <= p1) return d2 + (d1 - d2) * (pos - p2) / (p1 - p2);
+  }
+  return -90;
+}
+function dbText(db) { return db <= -89.5 ? "-∞" : (db > 0 ? "+" : "") + db.toFixed(1); }
+function panText(p) {
+  if (Math.abs(p) < 0.005) return "C";
+  return (p < 0 ? "L" : "R") + Math.round(Math.abs(p) * 100);
+}
+function $(sel, el) { return (el || document).querySelector(sel); }
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "style") e.style.cssText = v;
+    else e.setAttribute(k, v);
+  }
+  for (const c of kids) if (c != null) e.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return e;
+}
+
+// ================================================================ zip（圧縮していない zip の中身を切り出して読む）
+class ZipReader {
+  constructor(blob) { this.blob = blob; this.entries = new Map(); }
+  async open() {
+    const size = this.blob.size;
+    const tailLen = Math.min(size, 65557 + 20);
+    const tail = new DataView(await this.blob.slice(size - tailLen).arrayBuffer());
+    let eocd = -1;
+    for (let i = tailLen - 22; i >= 0; i--) if (tail.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) throw new Error("zip ではありません");
+    let cdSize = tail.getUint32(eocd + 12, true), cdOff = tail.getUint32(eocd + 16, true);
+    if (cdOff === 0xffffffff || cdSize === 0xffffffff) {           // zip64
+      const loc = eocd - 20;
+      if (loc >= 0 && tail.getUint32(loc, true) === 0x07064b50) {
+        const z64 = Number(tail.getBigUint64(loc + 8, true));
+        const d = new DataView(await this.blob.slice(z64, z64 + 56).arrayBuffer());
+        cdSize = Number(d.getBigUint64(40, true)); cdOff = Number(d.getBigUint64(48, true));
+      }
+    }
+    const cd = new DataView(await this.blob.slice(cdOff, cdOff + cdSize).arrayBuffer());
+    const dec = new TextDecoder("utf-8");
+    let p = 0;
+    while (p + 46 <= cd.byteLength && cd.getUint32(p, true) === 0x02014b50) {
+      const method = cd.getUint16(p + 10, true);
+      let csize = cd.getUint32(p + 20, true), usize = cd.getUint32(p + 24, true);
+      const nlen = cd.getUint16(p + 28, true), xlen = cd.getUint16(p + 30, true), clen = cd.getUint16(p + 32, true);
+      let lho = cd.getUint32(p + 42, true);
+      const name = dec.decode(new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nlen));
+      let x = p + 46 + nlen;
+      const xend = x + xlen;
+      while (x + 4 <= xend) {
+        const id = cd.getUint16(x, true), sz = cd.getUint16(x + 2, true);
+        if (id === 1) {
+          let q = x + 4;
+          if (usize === 0xffffffff) { usize = Number(cd.getBigUint64(q, true)); q += 8; }
+          if (csize === 0xffffffff) { csize = Number(cd.getBigUint64(q, true)); q += 8; }
+          if (lho === 0xffffffff) { lho = Number(cd.getBigUint64(q, true)); q += 8; }
+        }
+        x += 4 + sz;
+      }
+      this.entries.set(name, { method, size: csize, lho, start: null });
+      p = xend + clen;
+    }
+    return this;
+  }
+  async slice(name) {
+    const e = this.entries.get(name);
+    if (!e) throw new Error("zip の中に " + name + " がありません");
+    if (e.method !== 0) throw new Error("圧縮された zip は読めません（Sound Craft の書き出しをそのまま使ってください）");
+    if (e.start == null) {
+      const d = new DataView(await this.blob.slice(e.lho, e.lho + 30).arrayBuffer());
+      e.start = e.lho + 30 + d.getUint16(26, true) + d.getUint16(28, true);
+    }
+    return this.blob.slice(e.start, e.start + e.size);
+  }
+  async text(name) { return await (await this.slice(name)).text(); }
+}
+
+// ================================================================ この端末に残す（IndexedDB）
+const DB = {
+  db: null,
+  open() {
+    if (this.db) return Promise.resolve(this.db);
+    return new Promise((ok, ng) => {
+      const r = indexedDB.open("scmobile", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("kv");
+      r.onsuccess = () => { this.db = r.result; ok(this.db); };
+      r.onerror = () => ng(r.error);
+    });
+  },
+  async get(k) {
+    const db = await this.open();
+    return new Promise((ok, ng) => {
+      const q = db.transaction("kv").objectStore("kv").get(k);
+      q.onsuccess = () => ok(q.result); q.onerror = () => ng(q.error);
+    });
+  },
+  async put(k, v) {
+    const db = await this.open();
+    return new Promise((ok, ng) => {
+      const tx = db.transaction("kv", "readwrite");
+      tx.objectStore("kv").put(v, k);
+      tx.oncomplete = () => ok(); tx.onerror = () => ng(tx.error); tx.onabort = () => ng(tx.error);
+    });
+  },
+  async del(k) {
+    const db = await this.open();
+    return new Promise((ok) => { const tx = db.transaction("kv", "readwrite"); tx.objectStore("kv").delete(k); tx.oncomplete = () => ok(); });
+  },
+};
+
+// ================================================================ 音を鳴らす係
+class Engine {
+  constructor(onState) { this.onState = onState; this.ctx = null; this.node = null; this.core = null; this.mode = ""; }
+  async init(sr) {
+    if (this.ctx && this.ctx.sampleRate === sr) return;
+    if (this.ctx) { try { await this.ctx.close(); } catch (e) { /* */ } }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    try { this.ctx = new AC({ sampleRate: sr, latencyHint: "playback" }); }
+    catch (e) { this.ctx = new AC(); }
+    this.rate = this.ctx.sampleRate / sr;
+    try {
+      if (!this.ctx.audioWorklet) throw new Error("no worklet");
+      const src = "(" + MixCoreFactory.toString() + ")(globalThis);\n" + "(" + workletMain.toString() + ")();";
+      const url = URL.createObjectURL(new Blob([src], { type: "application/javascript" }));
+      await this.ctx.audioWorklet.addModule(url);
+      this.node = new AudioWorkletNode(this.ctx, "scmix", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+      this.node.port.onmessage = (e) => this.onState(e.data);
+      this.node.connect(this.ctx.destination);
+      this.mode = "worklet";
+    } catch (e) {
+      // AudioWorklet が使えないときは ScriptProcessor（同じ計算を画面のスレッドで）
+      this.core = new MixCore(this.ctx.sampleRate);
+      const sp = this.ctx.createScriptProcessor(4096, 0, 2);
+      let last = 0;
+      sp.onaudioprocess = (ev) => {
+        const o = ev.outputBuffer;
+        this.core.process(o.getChannelData(0), o.getChannelData(1), o.length);
+        const now = performance.now();
+        if (now - last > 40) { last = now; this.onState(stateOf(this.core)); this.core.mpeak = 0; }
+      };
+      sp.connect(this.ctx.destination);
+      this.node = sp;
+      this.mode = "script";
+      setInterval(() => { if (!this.core.playing) this.onState(stateOf(this.core)); }, 200);
+    }
+  }
+  send(m, transfer) {
+    if (!this.node) return;                  // まだ用意していない（はじめて曲を開く前）
+    if (this.mode === "worklet") this.node.port.postMessage(m, transfer || []);
+    else handleMsg(this.core, m);
+  }
+  resume() { if (this.ctx && this.ctx.state !== "running") return this.ctx.resume(); }
+}
+function stateOf(c) {
+  return { t: "st", pos: c.pos, playing: c.playing, waiting: c.waiting, under: c.under, meters: Array.from(c.meters), mpeak: c.mpeak };
+}
+function handleMsg(c, m) {
+  switch (m.t) {
+    case "setup": c.setup(m.info); break;
+    case "mix": c.setMix(m.mix); break;
+    case "put": c.put(m.ti, m.ci, m.chs); break;
+    case "keep": c.keep(m.list); break;
+    case "play": c.play(); break;
+    case "stop": c.stop(); break;
+    case "seek": c.seek(m.pos); break;
+    case "loop": c.loop = m.loop; break;
+  }
+}
+// AudioWorklet の中で動く部分（toString して渡す）
+function workletMain() {
+  class P extends AudioWorkletProcessor {
+    constructor() {
+      super();
+      this.core = new MixCore(sampleRate);
+      this.n = 0;
+      this.port.onmessage = (e) => {
+        const m = e.data, c = this.core;
+        switch (m.t) {
+          case "setup": c.setup(m.info); break;
+          case "mix": c.setMix(m.mix); break;
+          case "put": c.put(m.ti, m.ci, m.chs); break;
+          case "keep": c.keep(m.list); break;
+          case "play": c.play(); break;
+          case "stop": c.stop(); break;
+          case "seek": c.seek(m.pos); break;
+          case "loop": c.loop = m.loop; break;
+        }
+        this.post();
+      };
+    }
+    post() {
+      const c = this.core;
+      this.port.postMessage({ t: "st", pos: c.pos, playing: c.playing, waiting: c.waiting, under: c.under,
+                              meters: Array.from(c.meters), mpeak: c.mpeak });
+      c.mpeak = 0;
+    }
+    process(inputs, outputs) {
+      const o = outputs[0];
+      this.core.process(o[0], o[1] || o[0], o[0].length);
+      if (++this.n % 12 === 0) this.post();
+      return true;
+    }
+  }
+  registerProcessor("scmix", P);
+}
+
+// ================================================================ アプリ
+const App = {
+  info: null, zip: null, mix: null, base: null, hist: [], redo: [],
+  st: { pos: 0, playing: false, waiting: false, meters: [], mpeak: 0 },
+  loaded: new Set(), pending: new Set(), decoding: 0, epoch: 0,
+  loopOn: false, meterHold: [], mmeter: 0,
+  engine: null,
+
+  async start() {
+    this.engine = new Engine((s) => this.onState(s));
+    this.buildShell();
+    this.setupInput();
+    try {
+      const cur = await DB.get("current");
+      if (cur && cur.blob) await this.load(cur.blob, true);
+      else this.showEmpty();
+    } catch (e) { this.showEmpty(); }
+    setInterval(() => this.schedule(), 150);
+    requestAnimationFrame(() => this.frame());
+    if ("serviceWorker" in navigator && location.protocol === "https:" && !RN) {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    }
+  },
+
+  // ---- 画面の枠
+  buildShell() {
+    const root = $("#app");
+    root.innerHTML = "";
+    this.el = {};
+    const hdr = h("header", {},
+      h("div", { class: "logo" }, h("span", { class: "l1" }, "SOUND CRAFT"), h("span", { class: "l2" }, "Mobile")),
+      this.el.title = h("div", { class: "title" }, ""),
+      h("div", { class: "hbtns" },
+        h("button", { class: "btn", onclick: () => this.pickFile() }, "曲を開く"),
+        this.el.undo = h("button", { class: "btn icon", title: "取り消し", onclick: () => this.undo() }, "↶"),
+        this.el.redoB = h("button", { class: "btn icon", title: "やり直し", onclick: () => this.redoIt() }, "↷"),
+        h("button", { class: "btn hot", onclick: () => this.exportMix() }, "家へ戻す"),
+        h("button", { class: "btn icon", title: "そのほか", onclick: () => this.menu() }, "⋯")));
+    const tr = h("div", { class: "transport" },
+      h("button", { class: "tbtn", title: "最初へ", onclick: () => this.seek(this.loopOn ? this.loopRange()[0] : 0) }, "⏮"),
+      this.el.play = h("button", { class: "tbtn play", title: "再生・停止", onclick: () => this.toggle() }, "▶"),
+      this.el.loop = h("button", { class: "tbtn", title: "くり返し", onclick: () => this.toggleLoop() }, "⟲"),
+      h("div", { class: "clock" }, this.el.bars = h("div", { class: "bars" }, "1| 1| 000"), this.el.time = h("div", { class: "time" }, "0:00.0")),
+      this.el.ov = h("canvas", { class: "overview" }));
+    this.el.note = h("div", { class: "note" });
+    this.el.mixer = h("div", { class: "mixer" });
+    this.el.toast = h("div", { class: "toast" });
+    root.append(hdr, tr, this.el.note, this.el.mixer, this.el.toast);
+    this.ovEvents();
+    window.addEventListener("resize", () => this.drawOverview());
+    document.addEventListener("keydown", (e) => {
+      if (e.target && e.target.tagName === "INPUT") return;
+      if (e.code === "Space") { e.preventDefault(); this.toggle(); }
+      if ((e.ctrlKey || e.metaKey) && e.key === "z") { e.preventDefault(); e.shiftKey ? this.redoIt() : this.undo(); }
+    });
+  },
+  setupInput() {
+    this.input = h("input", { type: "file", accept: ".zip,application/zip,application/x-zip-compressed,application/octet-stream,*/*", style: "display:none" });
+    this.input.addEventListener("change", () => {
+      const f = this.input.files && this.input.files[0];
+      this.input.value = "";
+      if (f) this.load(f, false);
+    });
+    document.body.append(this.input);
+  },
+  pickFile() { this.input.click(); },
+  showEmpty() {
+    this.el.title.textContent = "";
+    this.el.mixer.innerHTML = "";
+    this.el.note.innerHTML = "";
+    this.el.mixer.append(h("div", { class: "empty" },
+      h("div", { class: "big" }, "家の Sound Craft で書き出した「外出用」の zip を開いてください"),
+      h("p", {}, "Sound Craft：ファイル → 「外で続きをする（スマホ・タブレットへ書き出す）…」"),
+      h("p", {}, "Google ドライブなどから受け取った zip を、「曲を開く」で選びます。曲はこの端末の中だけで使い、どこにも送りません。"),
+      h("button", { class: "btn hot big", onclick: () => this.pickFile() }, "曲を開く")));
+  },
+
+  // ---- 曲を開く
+  async load(blob, restoring) {
+    this.toast(restoring ? "前の曲を開いています…" : "曲を開いています…", 0);
+    try {
+      const zip = await new ZipReader(blob).open();
+      const info = JSON.parse(await zip.text("mix.json"));
+      if (info.format !== "scmobile") throw new Error("Sound Craft の「外出用」の zip ではありません");
+      if (info.version > 1) throw new Error("このアプリより新しい形の zip です。アプリを新しくしてください");
+      this.engine.send({ t: "stop" });
+      this.scaled = null;
+      this.zip = zip; this.info = info;
+      this.loaded.clear(); this.pending.clear(); this.epoch++;
+      this.base = this.stateFromInfo(info);
+      const saved = await DB.get("mix:" + info.export_id).catch(() => null);
+      this.mix = saved && saved.mix ? saved.mix : JSON.parse(JSON.stringify(this.base));
+      this.hist = (saved && saved.hist) || []; this.redo = [];
+      if (!restoring) {
+        try { await DB.put("current", { blob, name: info.song, at: Date.now() }); }
+        catch (e) { this.toast("この端末に曲を残せませんでした（空きが足りないかもしれません）。開いている間は使えます", 6000); }
+      }
+      await this.engine.init(info.sr);
+      const r = this.engine.rate;
+      const scaled = JSON.parse(JSON.stringify(info));
+      if (Math.abs(r - 1) > 1e-9) {          // 曲と違う周波数でしか鳴らせない端末
+        scaled.chunk = Math.round(info.chunk * r); scaled.length = Math.round(info.length * r);
+        for (const t of scaled.tracks) if (t.auto) for (const k of Object.keys(t.auto)) t.auto[k] = t.auto[k].map(([p, v]) => [p * r, v]);
+      }
+      this.scaled = scaled;
+      this.engine.send({ t: "setup", info: { chunk: scaled.chunk, length: scaled.length, tracks: scaled.tracks } });
+      this.st = { pos: 0, playing: false, waiting: false, meters: [], mpeak: 0 };
+      this.sendMix();
+      this.buildMixer();
+      this.drawOverview();
+      this.toast("", 1);
+    } catch (e) {
+      this.toast("開けませんでした：" + (e && e.message ? e.message : e), 6000);
+      if (!this.info) this.showEmpty();
+    }
+  },
+  stateFromInfo(info) {
+    const tracks = {};
+    for (const t of info.tracks) tracks[t.id] = { vol_db: t.state.vol_db, pan: t.state.pan, mute: !!t.state.mute, solo: !!t.state.solo };
+    return { tracks, master_db: info.master.vol_db };
+  },
+  sendMix() {
+    const m = { tracks: this.info.tracks.map((t) => this.mix.tracks[t.id]), master_db: this.mix.master_db };
+    this.engine.send({ t: "mix", mix: m });
+    this.persist();
+  },
+  persist() {
+    clearTimeout(this._pt);
+    this._pt = setTimeout(() => {
+      if (!this.info) return;
+      DB.put("mix:" + this.info.export_id, { mix: this.mix, hist: this.hist.slice(-60), at: Date.now() }).catch(() => {});
+    }, 400);
+  },
+  // ---- 取り消し
+  remember() { this.hist.push(JSON.stringify(this.mix)); if (this.hist.length > 200) this.hist.shift(); this.redo = []; },
+  undo() {
+    if (!this.hist.length) return this.toast("取り消せるものはありません", 1500);
+    this.redo.push(JSON.stringify(this.mix)); this.mix = JSON.parse(this.hist.pop()); this.sendMix(); this.refreshAll();
+  },
+  redoIt() {
+    if (!this.redo.length) return;
+    this.hist.push(JSON.stringify(this.mix)); this.mix = JSON.parse(this.redo.pop()); this.sendMix(); this.refreshAll();
+  },
+
+  // ---- ミキサーの画面
+  buildMixer() {
+    const info = this.info;
+    this.el.title.textContent = info.song;
+    const notes = [];
+    if (info.master.fx && info.master.fx.length) notes.push("マスターのエフェクト（" + info.master.fx.join("・") + "）は、まだアプリでは鳴りません。家の音と少し違います");
+    if (info.tracks.some((t) => t.locks && t.locks.sends)) notes.push("センド（リバーブなどへ送る量）は家の値のまま。Aux の音量・PAN は動かせます");
+    this.el.note.innerHTML = "";
+    for (const n of notes) this.el.note.append(h("div", {}, "ⓘ " + n));
+    const mx = this.el.mixer;
+    mx.innerHTML = "";
+    this.strips = [];
+    const box = h("div", { class: "strips" });
+    info.tracks.forEach((t, i) => { const s = this.makeStrip(t, i); this.strips.push(s); box.append(s.el); });
+    mx.append(box);
+    this.mstrip = this.makeMaster();
+    mx.append(this.mstrip.el);
+    this.refreshAll();
+  },
+  makeStrip(t, i) {
+    const col = t.color || COLORS[i % COLORS.length];
+    const s = { t, i };
+    const lockF = t.locks && t.locks.fader, lockP = t.locks && t.locks.pan;
+    s.el = h("div", { class: "strip" + (t.kind === "aux" ? " aux" : "") },
+      h("div", { class: "cbar", style: "background:" + col }),
+      h("div", { class: "name", title: t.name }, t.name),
+      h("div", { class: "fx", onclick: () => this.showFx(t) }, t.fx && t.fx.length ? "FX " + t.fx.length : (t.kind === "aux" ? "Aux" : "—")),
+      h("div", { class: "ms" },
+        s.m = h("button", { class: "mbtn", onclick: () => this.setFlag(t, "mute") }, "M"),
+        s.s = h("button", { class: "sbtn", onclick: () => this.setFlag(t, "solo") }, "S")),
+      s.knob = h("div", { class: "knob" + (lockP ? " locked" : "") }, s.kdot = h("div", { class: "kdot" })),
+      s.pv = h("div", { class: "pv" }, "C"),
+      s.fwrap = h("div", { class: "fwrap" + (lockF ? " locked" : "") },
+        h("div", { class: "scale" }, ...[12, 6, 0, -5, -10, -20, -30, -40, -60].map((d) =>
+          h("span", { style: "bottom:" + (dbToPos(d) * 100) + "%" }, d > 0 ? "+" + d : String(d)))),
+        s.ftrack = h("div", { class: "ftrack" }, s.cap = h("div", { class: "cap" })),
+        s.meter = h("div", { class: "meter" }, s.mfill = h("div", { class: "mfill" }))),
+      s.dv = h("div", { class: "dv", onclick: () => lockF ? this.toast(lockF, 3000) : this.typeDb(t) }, "0.0"));
+    this.faderEvents(s, lockF);
+    this.knobEvents(s, lockP);
+    return s;
+  },
+  makeMaster() {
+    const s = { master: true };
+    s.el = h("div", { class: "strip master" },
+      h("div", { class: "cbar", style: "background:#FF4FA3" }),
+      h("div", { class: "name" }, "Master"),
+      h("div", { class: "fx" }, ""),
+      h("div", { class: "ms" }),
+      h("div", { class: "knob ghost" }), h("div", { class: "pv" }, ""),
+      s.fwrap = h("div", { class: "fwrap" },
+        h("div", { class: "scale" }, ...[12, 6, 0, -5, -10, -20, -30, -40, -60].map((d) =>
+          h("span", { style: "bottom:" + (dbToPos(d) * 100) + "%" }, d > 0 ? "+" + d : String(d)))),
+        s.ftrack = h("div", { class: "ftrack" }, s.cap = h("div", { class: "cap" })),
+        s.meter = h("div", { class: "meter" }, s.mfill = h("div", { class: "mfill" }))),
+      s.dv = h("div", { class: "dv", onclick: () => this.typeDb(null) }, "0.0"));
+    this.faderEvents(s, null);
+    return s;
+  },
+  getDb(t) { return t ? this.mix.tracks[t.id].vol_db : this.mix.master_db; },
+  setDb(t, db) {
+    db = Math.max(-90, Math.min(12, Math.round(db * 10) / 10));
+    if (t) this.mix.tracks[t.id].vol_db = db; else this.mix.master_db = db;
+    this.sendMix();
+  },
+  faderEvents(s, lock) {
+    const el = s.fwrap;
+    let start = null, lastTap = 0;
+    el.addEventListener("pointerdown", (e) => {
+      if (lock) { this.toast(lock, 3000); return; }
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastTap < 320) { this.remember(); this.setDb(s.t || null, 0); this.refreshAll(); lastTap = 0; return; }
+      lastTap = now;
+      el.setPointerCapture(e.pointerId);
+      const r = s.ftrack.getBoundingClientRect();
+      const cur = dbToPos(this.getDb(s.t || null));
+      const capY = r.bottom - cur * r.height;
+      // つまみの所をつかんだら相対、それ以外はその場所へ
+      start = { y: e.clientY, pos: Math.abs(e.clientY - capY) < 26 ? cur : 1 - (e.clientY - r.top) / r.height, h: r.height, moved: false };
+      this.remember();
+      if (Math.abs(e.clientY - capY) >= 26) { this.setDb(s.t || null, posToDb(start.pos)); this.refreshAll(); }
+    });
+    el.addEventListener("pointermove", (e) => {
+      if (!start) return;
+      const k = e.shiftKey ? 0.25 : 1;
+      const p = start.pos - (e.clientY - start.y) / start.h * k;
+      this.setDb(s.t || null, posToDb(p));
+      this.refreshAll();
+    });
+    const end = () => { start = null; };
+    el.addEventListener("pointerup", end); el.addEventListener("pointercancel", end);
+  },
+  knobEvents(s, lock) {
+    const el = s.knob;
+    let start = null, lastTap = 0;
+    el.addEventListener("pointerdown", (e) => {
+      if (lock) { this.toast(lock, 3000); return; }
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastTap < 320) { this.remember(); this.mix.tracks[s.t.id].pan = 0; this.sendMix(); this.refreshAll(); lastTap = 0; return; }
+      lastTap = now;
+      el.setPointerCapture(e.pointerId);
+      start = { x: e.clientX, y: e.clientY, p: this.mix.tracks[s.t.id].pan };
+      this.remember();
+    });
+    el.addEventListener("pointermove", (e) => {
+      if (!start) return;
+      const d = ((e.clientX - start.x) - (e.clientY - start.y)) / 140;
+      let p = Math.max(-1, Math.min(1, start.p + d));
+      p = Math.round(p * 100) / 100;
+      this.mix.tracks[s.t.id].pan = p;
+      this.sendMix(); this.refreshAll();
+    });
+    const end = () => { start = null; };
+    el.addEventListener("pointerup", end); el.addEventListener("pointercancel", end);
+  },
+  setFlag(t, k) {
+    this.remember();
+    this.mix.tracks[t.id][k] = !this.mix.tracks[t.id][k];
+    this.sendMix(); this.refreshAll();
+  },
+  refreshAll() {
+    if (!this.strips) return;
+    for (const s of this.strips) {
+      const m = this.mix.tracks[s.t.id];
+      s.m.classList.toggle("on", !!m.mute);
+      s.s.classList.toggle("on", !!m.solo);
+      s.cap.style.bottom = (dbToPos(m.vol_db) * 100) + "%";
+      s.dv.textContent = dbText(m.vol_db);
+      const changed = JSON.stringify(m) !== JSON.stringify(this.base.tracks[s.t.id]);
+      s.el.classList.toggle("changed", changed);
+      s.kdot.style.transform = "rotate(" + (m.pan * 135) + "deg)";
+      s.pv.textContent = panText(m.pan);
+    }
+    const ms = this.mstrip;
+    ms.cap.style.bottom = (dbToPos(this.mix.master_db) * 100) + "%";
+    ms.dv.textContent = dbText(this.mix.master_db);
+    ms.el.classList.toggle("changed", Math.abs(this.mix.master_db - this.base.master_db) > 1e-6);
+    this.el.undo.disabled = !this.hist.length;
+    this.el.redoB.disabled = !this.redo.length;
+  },
+  showFx(t) {
+    const lines = [];
+    if (t.fx && t.fx.length) lines.push("エフェクト：" + t.fx.join(" → ") + "（家でかけた音のまま。つまみは家で）");
+    if (t.locks) for (const v of Object.values(t.locks)) lines.push(v);
+    if (t.kind === "aux") lines.push("Aux（受け口）トラック");
+    this.dialog(t.name, lines.length ? lines : ["エフェクトなし"]);
+  },
+  typeDb(t) {
+    const cur = this.getDb(t);
+    const inp = h("input", { type: "number", step: "0.1", min: "-90", max: "12", value: cur.toFixed(1), inputmode: "decimal" });
+    this.dialog((t ? t.name : "マスター") + " の音量（dB）", [inp], () => {
+      const v = parseFloat(inp.value);
+      if (!isNaN(v)) { this.remember(); this.setDb(t, v); this.refreshAll(); }
+    });
+    setTimeout(() => { inp.focus(); inp.select(); }, 50);
+  },
+  menu() {
+    const items = [
+      h("button", { class: "btn wide", onclick: () => { this.closeDialog(); this.resetMix(); } }, "家の値に全部戻す"),
+      h("button", { class: "btn wide", onclick: () => { this.closeDialog(); this.forget(); } }, "この端末の曲を消す"),
+      h("div", { class: "small" }, "Sound Craft Mobile " + APP_VERSION + "（" + (this.engine.mode === "worklet" ? "AudioWorklet" : "ScriptProcessor") +
+        (this.engine.ctx ? "・" + this.engine.ctx.sampleRate + "Hz" : "") + "）"),
+      h("div", { class: "small" }, "曲の音・ミックスの値は、この端末の中だけに残します。どこにも送りません。"),
+    ];
+    if (this.info) items.unshift(h("div", { class: "small" }, "「" + this.info.song + "」 " + this.info.made + " に書き出したもの・トラック " + this.info.tracks.length));
+    this.dialog("そのほか", items);
+  },
+  resetMix() {
+    if (!this.info) return;
+    this.remember(); this.mix = JSON.parse(JSON.stringify(this.base)); this.sendMix(); this.refreshAll();
+  },
+  async forget() {
+    this.engine.send({ t: "stop" });
+    if (this.info) await DB.del("mix:" + this.info.export_id).catch(() => {});
+    await DB.del("current").catch(() => {});
+    this.info = null; this.zip = null; this.strips = null;
+    this.showEmpty();
+  },
+
+  // ---- 家へ戻す（小さな json）
+  async exportMix() {
+    if (!this.info) return this.toast("先に曲を開いてください", 2000);
+    const info = this.info;
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const saved = now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate()) + " " + pad(now.getHours()) + ":" + pad(now.getMinutes());
+    const tracks = {};
+    for (const t of info.tracks) tracks[t.id] = Object.assign({ name: t.name }, this.mix.tracks[t.id]);
+    const base = { tracks: {}, master: { vol_db: this.base.master_db } };
+    for (const t of info.tracks) base.tracks[t.id] = this.base.tracks[t.id];
+    const d = { format: "scmobile-mix", version: 1, export_id: info.export_id, song: info.song, saved, app: "Sound Craft Mobile " + APP_VERSION,
+                base, tracks, master: { vol_db: this.mix.master_db } };
+    const name = info.song + "（外で直したミックス " + (now.getMonth() + 1) + "月" + now.getDate() + "日" +
+                 pad(now.getHours()) + "時" + pad(now.getMinutes()) + "分）.json";
+    const text = JSON.stringify(d, null, 1);
+    try {
+      await saveText(name, text);
+      this.toast("家へ戻すファイルを作りました。Google ドライブなどに入れて、家の Sound Craft の「外で直したミックスを読み込む…」で開いてください", 6000);
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
+      this.toast("書き出せませんでした：" + (e.message || e), 5000);
+    }
+  },
+
+  // ---- 再生
+  toggle() {
+    if (!this.info) return;
+    this.engine.resume();
+    if (this.st.playing) this.engine.send({ t: "stop" });
+    else this.engine.send({ t: "play" });
+    this.st.playing = !this.st.playing;
+    this.el.play.textContent = this.st.playing ? "■" : "▶";
+    if (navigator.wakeLock && this.st.playing) navigator.wakeLock.request("screen").then((w) => { this.wl = w; }).catch(() => {});
+    else if (this.wl) { this.wl.release().catch(() => {}); this.wl = null; }
+  },
+  seek(p) {
+    if (!this.info) return;
+    p = Math.max(0, Math.min(this.scaled.length, Math.floor(p)));
+    this.st.pos = p;
+    this.engine.send({ t: "seek", pos: p });
+    this.schedule();
+  },
+  loopRange() { return [0, this.scaled ? this.scaled.length : 0]; },
+  toggleLoop() {
+    this.loopOn = !this.loopOn;
+    this.el.loop.classList.toggle("on", this.loopOn);
+    this.engine.send({ t: "loop", loop: this.loopOn ? this.loopRange() : null });
+  },
+  onState(s) {
+    if (s.t !== "st") return;
+    this.st = s;
+    for (let i = 0; i < (s.meters || []).length; i++) this.meterHold[i] = Math.max((this.meterHold[i] || 0) * 0.85, s.meters[i]);
+    this.mmeter = Math.max(this.mmeter * 0.85, s.mpeak || 0);
+  },
+  // 今の場所の前後のかたまりを読み出す（ほかは捨てる＝スマホのメモリーを少なく）
+  wanted() {
+    const sc = this.scaled;
+    const ci = Math.floor(this.st.pos / sc.chunk);
+    const frac = (this.st.pos - ci * sc.chunk) / sc.chunk;
+    const set = new Set([ci, ci + 1]);
+    if (frac > 0.5) set.add(ci + 2);
+    if (this.loopOn) { const l0 = Math.floor(this.loopRange()[0] / sc.chunk); set.add(l0); set.add(l0 + 1); }
+    return Array.from(set).filter((c) => c >= 0 && c < this.info.nchunks);
+  },
+  audible() {
+    const T = this.info.tracks, M = this.mix.tracks;
+    const anySolo = T.some((t) => t.kind !== "aux" && M[t.id].solo), anyAux = T.some((t) => t.kind === "aux" && M[t.id].solo);
+    return T.map((t) => {
+      const m = M[t.id];
+      const autoMute = t.auto && t.auto.mute;
+      let a;
+      if (m.mute && !autoMute) a = false;
+      else if (t.kind === "aux") a = !anyAux || m.solo;
+      else a = !anySolo || m.solo;
+      return a && (t.out || "master") === "master";
+    });
+  },
+  schedule() {
+    if (!this.info || !this.zip || !this.scaled) return;
+    const want = this.wanted();
+    const aud = this.audible();
+    const key = want.join(",");
+    if (key !== this._lastKeep) {
+      this._lastKeep = key;
+      this.engine.send({ t: "keep", list: want });
+      for (const k of Array.from(this.loaded)) if (!want.includes(k % 100000)) this.loaded.delete(k);
+    }
+    const jobs = [];
+    for (const ci of want) {
+      this.info.tracks.forEach((t, ti) => {
+        if (!aud[ti] || !t.chunks[ci]) return;
+        const k = ti * 100000 + ci;
+        if (!this.loaded.has(k) && !this.pending.has(k)) jobs.push([ti, ci, k, t]);
+      });
+    }
+    // 今の場所に近いものから
+    const cur = Math.floor(this.st.pos / this.scaled.chunk);
+    jobs.sort((a, b) => Math.abs(a[1] - cur) - Math.abs(b[1] - cur));
+    while (this.decoding < 3 && jobs.length) {
+      const [ti, ci, k, t] = jobs.shift();
+      this.pending.add(k);
+      this.decoding++;
+      const ep = this.epoch;
+      this.decodeChunk(t, ci).then((chs) => {
+        if (ep !== this.epoch) return;
+        this.loaded.add(k);
+        this.engine.send({ t: "put", ti, ci, chs }, chs.map((c) => c.buffer));
+      }).catch((e) => { this.toast("音を読めませんでした（" + t.name + "）：" + (e.message || e), 4000); })
+        .finally(() => { this.pending.delete(k); this.decoding--; });
+    }
+  },
+  async decodeChunk(t, ci) {
+    const blob = await this.zip.slice(t.chunks[ci]);
+    const buf = await blob.arrayBuffer();
+    const ab = await new Promise((ok, ng) => {
+      const p = this.engine.ctx.decodeAudioData(buf, ok, ng);
+      if (p && p.catch) p.catch(ng);
+    });
+    const chs = [];
+    for (let c = 0; c < Math.min(2, ab.numberOfChannels); c++) chs.push(new Float32Array(ab.getChannelData(c)));
+    return chs;
+  },
+
+  // ---- 毎フレーム
+  frame() {
+    requestAnimationFrame(() => this.frame());
+    if (!this.info || !this.scaled) return;
+    const s = this.st;
+    this.el.play.textContent = s.playing ? "■" : "▶";
+    this.el.play.classList.toggle("on", !!s.playing);
+    this.el.play.classList.toggle("wait", !!s.waiting);
+    const sr = this.engine.ctx ? this.engine.ctx.sampleRate : this.info.sr;
+    const songSec = this.info.t0 / this.info.sr + s.pos / sr;
+    const m = Math.floor(songSec / 60), sec = songSec - m * 60;
+    this.el.time.textContent = m + ":" + (sec < 10 ? "0" : "") + sec.toFixed(1);
+    const beatSec = 60 / (this.info.bpm || 120);
+    const beats = songSec - this.info.bar1 / this.info.sr;
+    const bpb = (this.info.meter && this.info.meter[0]) || 4;
+    const b = beats / beatSec;
+    const bar = Math.floor(b / bpb), beat = Math.floor(b - bar * bpb), tick = Math.floor((b - Math.floor(b)) * 960);
+    this.el.bars.textContent = (bar + 1) + "| " + (beat + 1) + "| " + String(Math.max(0, tick)).padStart(3, "0");
+    if (this.strips) {
+      this.strips.forEach((st, i) => {
+        const v = this.meterHold[i] || 0;
+        const db = v > 0 ? 20 * Math.log10(v) : -90;
+        st.mfill.style.height = (dbToPos(db) * 100) + "%";
+        st.mfill.classList.toggle("clip", v >= 1);
+        this.meterHold[i] = (this.meterHold[i] || 0) * (s.playing ? 1 : 0.8);
+      });
+      const v = this.mmeter;
+      const db = v > 0 ? 20 * Math.log10(v) : -90;
+      this.mstrip.mfill.style.height = (dbToPos(db) * 100) + "%";
+      this.mstrip.mfill.classList.toggle("clip", v >= 1);
+      if (!s.playing) this.mmeter *= 0.8;
+    }
+    this.drawOverview(true);
+  },
+  ovEvents() {
+    const c = this.el.ov;
+    let down = false;
+    const at = (e) => {
+      if (!this.info) return;
+      const r = c.getBoundingClientRect();
+      const f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      this.seek(f * this.scaled.length);
+    };
+    c.addEventListener("pointerdown", (e) => { down = true; c.setPointerCapture(e.pointerId); at(e); });
+    c.addEventListener("pointermove", (e) => { if (down) at(e); });
+    c.addEventListener("pointerup", () => { down = false; });
+    c.addEventListener("pointercancel", () => { down = false; });
+  },
+  drawOverview(fast) {
+    const c = this.el.ov;
+    if (!c) return;
+    const dpr = window.devicePixelRatio || 1;
+    const W = Math.max(50, Math.floor(c.clientWidth * dpr)), H = Math.max(20, Math.floor(c.clientHeight * dpr));
+    if (c.width !== W || c.height !== H) { c.width = W; c.height = H; this._ovBg = null; }
+    const g = c.getContext("2d");
+    if (!this.info || !this.scaled) { g.clearRect(0, 0, W, H); return; }
+    if (!this._ovBg || !fast) {
+      const bg = document.createElement("canvas"); bg.width = W; bg.height = H;
+      const b = bg.getContext("2d");
+      b.fillStyle = "#0E1430"; b.fillRect(0, 0, W, H);
+      const T = this.info.tracks, n = T.length, rowH = (H - 4) / Math.max(1, n);
+      T.forEach((t, i) => {
+        b.fillStyle = t.color || COLORS[i % COLORS.length];
+        b.globalAlpha = 0.55;
+        t.chunks.forEach((x, ci) => {
+          if (!x) return;
+          const x0 = ci / this.info.nchunks * W, x1 = (ci + 1) / this.info.nchunks * W;
+          b.fillRect(x0, 2 + i * rowH, Math.max(1, x1 - x0), Math.max(1, rowH - 1));
+        });
+      });
+      b.globalAlpha = 1;
+      b.fillStyle = "#FF4FA3";
+      for (const mk of this.info.markers || []) {
+        const x = mk.pos / this.info.length * W;
+        b.fillRect(x, 0, Math.max(1, dpr), H);
+      }
+      this._ovBg = bg;
+    }
+    g.drawImage(this._ovBg, 0, 0);
+    if (this.loopOn) { g.strokeStyle = "#3DE3D3"; g.lineWidth = 2 * dpr; g.strokeRect(1, 1, W - 2, H - 2); }
+    const x = this.st.pos / this.scaled.length * W;
+    g.fillStyle = "#3DE3D3";
+    g.fillRect(x - dpr, 0, 2 * dpr, H);
+  },
+
+  // ---- 小さな窓・知らせ
+  toast(msg, ms) {
+    const t = this.el.toast;
+    clearTimeout(this._tt);
+    if (!msg) { t.classList.remove("show"); return; }
+    t.textContent = msg; t.classList.add("show");
+    if (ms) this._tt = setTimeout(() => t.classList.remove("show"), ms);
+  },
+  dialog(title, lines, onOk) {
+    this.closeDialog();
+    const body = h("div", { class: "dbody" });
+    for (const l of lines) body.append(typeof l === "string" ? h("p", {}, l) : l);
+    const btns = h("div", { class: "dbtns" });
+    if (onOk) {
+      btns.append(h("button", { class: "btn", onclick: () => this.closeDialog() }, "やめる"),
+                  h("button", { class: "btn hot", onclick: () => { this.closeDialog(); onOk(); } }, "決める"));
+    } else btns.append(h("button", { class: "btn", onclick: () => this.closeDialog() }, "閉じる"));
+    this._dlg = h("div", { class: "dlgback", onclick: (e) => { if (e.target === this._dlg) this.closeDialog(); } },
+      h("div", { class: "dlg" }, h("div", { class: "dtitle" }, title), body, btns));
+    document.body.append(this._dlg);
+  },
+  closeDialog() { if (this._dlg) { this._dlg.remove(); this._dlg = null; } },
+};
+
+// ファイルを保存する（Android のアプリ＝アプリに渡す／iPhone＝共有シート／パソコン＝ダウンロード）
+async function saveText(name, text) {
+  if (RN) { RN.postMessage(JSON.stringify({ type: "save", name, text })); return; }
+  const file = new File([text], name, { type: "application/json" });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: name }); return; }
+  const a = h("a", { href: URL.createObjectURL(file), download: name });
+  document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+}
+
+window.SCMobile = App;
+window.addEventListener("DOMContentLoaded", () => App.start());

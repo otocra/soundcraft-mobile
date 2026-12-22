@@ -3,7 +3,7 @@
    曲の音はこの端末の中だけで読み、どこにも送らない。 */
 "use strict";
 
-const APP_VERSION = "1.0";
+const APP_VERSION = "1.1";
 const RN = window.ReactNativeWebView || null;          // Android のアプリの中で動いているとき
 const FADER_TABLE = [[12, 1.0], [6, 0.9], [0, 0.76], [-5, 0.65], [-10, 0.54], [-20, 0.39], [-30, 0.27],
                      [-40, 0.17], [-60, 0.06], [-90, 0.0]];
@@ -146,7 +146,8 @@ class Engine {
     this.rate = this.ctx.sampleRate / sr;
     try {
       if (!this.ctx.audioWorklet) throw new Error("no worklet");
-      const src = "(" + MixCoreFactory.toString() + ")(globalThis);\n" + "(" + workletMain.toString() + ")();";
+      const src = "(" + FxCoreFactory.toString() + ")(globalThis);\n(" + MixCoreFactory.toString() + ")(globalThis);\n" +
+                  "(" + workletMain.toString() + ")();";
       const url = URL.createObjectURL(new Blob([src], { type: "application/javascript" }));
       await this.ctx.audioWorklet.addModule(url);
       this.node = new AudioWorkletNode(this.ctx, "scmix", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
@@ -314,7 +315,7 @@ const App = {
       const zip = await new ZipReader(blob).open();
       const info = JSON.parse(await zip.text("mix.json"));
       if (info.format !== "scmobile") throw new Error("Sound Craft の「外出用」の zip ではありません");
-      if (info.version > 1) throw new Error("このアプリより新しい形の zip です。アプリを新しくしてください");
+      if (info.version > 2) throw new Error("このアプリより新しい形の zip です。アプリを新しくしてください");
       this.engine.send({ t: "stop" });
       this.scaled = null;
       this.zip = zip; this.info = info;
@@ -335,7 +336,8 @@ const App = {
         for (const t of scaled.tracks) if (t.auto) for (const k of Object.keys(t.auto)) t.auto[k] = t.auto[k].map(([p, v]) => [p * r, v]);
       }
       this.scaled = scaled;
-      this.engine.send({ t: "setup", info: { chunk: scaled.chunk, length: scaled.length, tracks: scaled.tracks } });
+      this.engine.send({ t: "setup", info: { chunk: scaled.chunk, length: scaled.length, tracks: scaled.tracks,
+                                             buses: scaled.buses || [], master: scaled.master } });
       this.st = { pos: 0, playing: false, waiting: false, meters: [], mpeak: 0 };
       this.sendMix();
       this.buildMixer();
@@ -348,11 +350,17 @@ const App = {
   },
   stateFromInfo(info) {
     const tracks = {};
-    for (const t of info.tracks) tracks[t.id] = { vol_db: t.state.vol_db, pan: t.state.pan, mute: !!t.state.mute, solo: !!t.state.solo };
-    return { tracks, master_db: info.master.vol_db };
+    const fxOf = (list) => (list || []).filter((f) => f.ok).map((f) => ({ ix: f.ix, type: f.type, on: !!f.on, p: JSON.parse(JSON.stringify(f.p || {})) }));
+    for (const t of info.tracks) {
+      tracks[t.id] = { vol_db: t.state.vol_db, pan: t.state.pan, mute: !!t.state.mute, solo: !!t.state.solo,
+                       sends: (t.state.sends || []).map((x) => ({ bus: x.bus, db: x.db, pre: !!x.pre, on: x.on !== false })),
+                       fx: t.live ? fxOf(t.fxlist) : [] };
+    }
+    return { tracks, master_db: info.master.vol_db, master_fx: info.master.live ? fxOf(info.master.fxlist) : [] };
   },
   sendMix() {
-    const m = { tracks: this.info.tracks.map((t) => this.mix.tracks[t.id]), master_db: this.mix.master_db };
+    const m = { tracks: this.info.tracks.map((t) => this.mix.tracks[t.id]), master_db: this.mix.master_db,
+                master_fx: this.mix.master_fx || [] };
     this.engine.send({ t: "mix", mix: m });
     this.persist();
   },
@@ -379,8 +387,8 @@ const App = {
     const info = this.info;
     this.el.title.textContent = info.song;
     const notes = [];
-    if (info.master.fx && info.master.fx.length) notes.push("マスターのエフェクト（" + info.master.fx.join("・") + "）は、まだアプリでは鳴りません。家の音と少し違います");
-    if (info.tracks.some((t) => t.locks && t.locks.sends)) notes.push("センド（リバーブなどへ送る量）は家の値のまま。Aux の音量・PAN は動かせます");
+    if (info.master.fx && info.master.fx.length && !info.master.live) notes.push("マスターのエフェクト（" + info.master.fx.join("・") + "）にパソコンのプラグインがあるので、アプリでは鳴りません。家の音と少し違います");
+    if (info.tracks.some((t) => t.locks && t.locks.sends)) notes.push("パソコンのプラグインの Aux へのセンドは家の値のまま。ほかのセンド・エフェクトは「FX」を押すと動かせます");
     this.el.note.innerHTML = "";
     for (const n of notes) this.el.note.append(h("div", {}, "ⓘ " + n));
     const mx = this.el.mixer;
@@ -400,7 +408,9 @@ const App = {
     s.el = h("div", { class: "strip" + (t.kind === "aux" ? " aux" : "") },
       h("div", { class: "cbar", style: "background:" + col }),
       h("div", { class: "name", title: t.name }, t.name),
-      h("div", { class: "fx", onclick: () => this.showFx(t) }, t.fx && t.fx.length ? "FX " + t.fx.length : (t.kind === "aux" ? "Aux" : "—")),
+      s.fxl = h("div", { class: "fx" + (t.live ? " live" : ""), onclick: () => this.showFx(t) },
+               t.fx && t.fx.length ? (t.live ? "FX " + t.fx.length + " ✎" : "FX " + t.fx.length) :
+               ((t.state.sends || []).length ? "Send ✎" : (t.kind === "aux" ? "Aux" : "—"))),
       h("div", { class: "ms" },
         s.m = h("button", { class: "mbtn", onclick: () => this.setFlag(t, "mute") }, "M"),
         s.s = h("button", { class: "sbtn", onclick: () => this.setFlag(t, "solo") }, "S")),
@@ -421,7 +431,8 @@ const App = {
     s.el = h("div", { class: "strip master" },
       h("div", { class: "cbar", style: "background:#FF4FA3" }),
       h("div", { class: "name" }, "Master"),
-      h("div", { class: "fx" }, ""),
+      h("div", { class: "fx" + (this.info.master.live ? " live" : ""), onclick: () => this.showFx(null) },
+        this.info.master.fxlist && this.info.master.fxlist.length ? "FX " + this.info.master.fxlist.length + (this.info.master.live ? " ✎" : "") : ""),
       h("div", { class: "ms" }),
       h("div", { class: "knob ghost" }), h("div", { class: "pv" }, ""),
       s.fwrap = h("div", { class: "fwrap" },
@@ -512,16 +523,114 @@ const App = {
     const ms = this.mstrip;
     ms.cap.style.bottom = (dbToPos(this.mix.master_db) * 100) + "%";
     ms.dv.textContent = dbText(this.mix.master_db);
-    ms.el.classList.toggle("changed", Math.abs(this.mix.master_db - this.base.master_db) > 1e-6);
+    ms.el.classList.toggle("changed", Math.abs(this.mix.master_db - this.base.master_db) > 1e-6 ||
+                           JSON.stringify(this.mix.master_fx || []) !== JSON.stringify(this.base.master_fx || []));
     this.el.undo.disabled = !this.hist.length;
     this.el.redoB.disabled = !this.redo.length;
   },
+  // ---- エフェクト・センド（第 2 段階：内蔵エフェクトはつまみを動かせる）
   showFx(t) {
-    const lines = [];
-    if (t.fx && t.fx.length) lines.push("エフェクト：" + t.fx.join(" → ") + "（家でかけた音のまま。つまみは家で）");
-    if (t.locks) for (const v of Object.values(t.locks)) lines.push(v);
-    if (t.kind === "aux") lines.push("Aux（受け口）トラック");
-    this.dialog(t.name, lines.length ? lines : ["エフェクトなし"]);
+    const info = this.info;
+    const node = t ? t : info.master;
+    const list = node.fxlist || [];
+    const live = t ? !!t.live : !!info.master.live;
+    const st = t ? this.mix.tracks[t.id] : this.mix;
+    const fxs = t ? st.fx : (st.master_fx || (st.master_fx = []));
+    const body = [];
+    if (!list.length) body.push(h("p", { class: "small" }, "インサートのエフェクトはありません"));
+    list.forEach((f) => {
+      const cur = fxs.find((x) => x.ix === f.ix);
+      const row = h("div", { class: "fxrow" + (cur ? "" : " baked") });
+      const lab = "ABCDEFGHIJ"[f.ix] || "";
+      const head = h("div", { class: "fxhead" }, h("span", { class: "slot" }, lab), h("span", { class: "fxname" }, f.name));
+      row.append(head);
+      if (cur && live) {
+        const onb = h("button", { class: "mini" + (cur.on ? " on" : ""), onclick: () => {
+          this.remember(); cur.on = !cur.on; onb.classList.toggle("on", cur.on); onb.textContent = cur.on ? "入" : "切";
+          this.sendMix(); this.refreshAll(); } }, cur.on ? "入" : "切");
+        head.append(onb);
+        row.append(this.fxParams(f, cur));
+      } else {
+        row.append(h("div", { class: "small" }, f.ok ? "（このトラックにはパソコンのプラグインもあるので、家でかけた音のまま）" :
+                                                 "パソコンのプラグイン（など）：家でかけた音のまま。つまみは家で"));
+      }
+      body.push(row);
+    });
+    if (t && (st.sends || []).length) {
+      body.push(h("div", { class: "sechead" }, "センド（Aux へ送る量）"));
+      st.sends.forEach((sd, k) => {
+        const ok = (t.send_ok || [])[k];
+        const bname = ((info.buses || []).find((b) => b.id === sd.bus) || {}).name || sd.bus;
+        const val = h("span", { class: "pvv" }, dbText(sd.db));
+        const rng = h("input", { type: "range", min: "0", max: "1000", value: String(Math.round(dbToPos(sd.db) * 1000)) });
+        if (!ok) rng.disabled = true;
+        rng.addEventListener("pointerdown", () => this.remember());
+        rng.addEventListener("input", () => { sd.db = Math.round(posToDb(rng.value / 1000) * 10) / 10; val.textContent = dbText(sd.db); this.sendMixSoon(); });
+        const onb = h("button", { class: "mini" + (sd.on ? " on" : ""), onclick: () => {
+          if (!ok) return; this.remember(); sd.on = !sd.on; onb.classList.toggle("on", sd.on); onb.textContent = sd.on ? "入" : "切"; this.sendMix(); this.refreshAll(); } },
+          sd.on ? "入" : "切");
+        body.push(h("div", { class: "prm" + (ok ? "" : " locked") }, h("span", { class: "pl" }, bname + (sd.pre ? "（プリ）" : "")), rng, val, onb));
+        if (!ok) body.push(h("div", { class: "small" }, "送り先の Aux にパソコンのプラグインがあるので、家の値のまま"));
+      });
+    }
+    if (t && t.locks) for (const [k, v] of Object.entries(t.locks)) if (k !== "fx" && k !== "sends") body.push(h("p", { class: "small" }, v));
+    this.dialog(t ? t.name : "マスター", body);
+    if (this._dlg) this._dlg.querySelector(".dlg").classList.add("wide");
+  },
+  fxParams(f, cur) {
+    const defs = (this.info.fxdefs || {})[f.type] || { params: [], choices: {} };
+    const box = h("div", { class: "prms" });
+    const add = (label, ctrl, val) => box.append(h("div", { class: "prm" }, h("span", { class: "pl" }, label), ctrl, val));
+    if (f.type === "proeq") {
+      const mode = cur.p.mode === "detail" ? "detail" : "simple";
+      const key = mode === "detail" ? "d" : "s";
+      const nodes = SCFX.eqNodes(cur.p);
+      nodes.forEach((nd, i) => {
+        const fz = nd[0] >= 1000 ? (nd[0] / 1000) + "k" : String(nd[0]);
+        const shape = { bell: "", lshelf: "（低い棚）", hshelf: "（高い棚）", lcut: "（ローカット）", hcut: "（ハイカット）" }[nd[3]] || "";
+        if (nd[3] === "lcut" || nd[3] === "hcut") { add(fz + "Hz" + shape, h("span", { class: "small" }, "そのまま"), h("span")); return; }
+        const val = h("span", { class: "pvv" }, (nd[1] > 0 ? "+" : "") + nd[1].toFixed(1) + " dB");
+        const rng = h("input", { type: "range", min: "-180", max: "180", value: String(Math.round(nd[1] * 10)) });
+        rng.addEventListener("pointerdown", () => this.remember());
+        rng.addEventListener("input", () => {
+          const g = rng.value / 10;
+          const ns = SCFX.eqNodes(cur.p);
+          ns[i][1] = g;
+          cur.p[key] = ns;
+          val.textContent = (g > 0 ? "+" : "") + g.toFixed(1) + " dB";
+          this.sendMixSoon();
+        });
+        add(fz + "Hz" + shape, rng, val);
+      });
+    }
+    for (const d of defs.params) {
+      const [k, label, mn, mx, dflt, unit, lg] = d;
+      const v0 = cur.p[k] !== undefined ? Number(cur.p[k]) : dflt;
+      const choices = (defs.choices || {})[k];
+      if (unit === "choice" && choices) {
+        const sel = h("select", {}, ...choices.map((c, i) => { const o = h("option", { value: String(i) }, c); if (Math.round(v0) === i) o.selected = true; return o; }));
+        sel.addEventListener("change", () => { this.remember(); cur.p[k] = Number(sel.value); this.sendMix(); this.refreshAll(); });
+        add(label, sel, h("span"));
+        continue;
+      }
+      const toPos = (v) => lg ? Math.log(v / mn) / Math.log(mx / mn) : (v - mn) / (mx - mn);
+      const fromPos = (q) => lg ? mn * Math.pow(mx / mn, q) : mn + (mx - mn) * q;
+      const fmt = (v) => (Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2)) + (unit && unit !== "choice" ? " " + unit : "");
+      const val = h("span", { class: "pvv" }, fmt(v0));
+      const rng = h("input", { type: "range", min: "0", max: "1000", value: String(Math.round(Math.max(0, Math.min(1, toPos(v0))) * 1000)) });
+      rng.addEventListener("pointerdown", () => this.remember());
+      rng.addEventListener("input", () => {
+        let v = fromPos(rng.value / 1000);
+        v = Math.round(v * 100) / 100;
+        cur.p[k] = v; val.textContent = fmt(v); this.sendMixSoon();
+      });
+      add(label, rng, val);
+    }
+    return box;
+  },
+  sendMixSoon() {
+    if (this._sms) return;
+    this._sms = setTimeout(() => { this._sms = null; this.sendMix(); this.refreshAll(); }, 40);
   },
   typeDb(t) {
     const cur = this.getDb(t);
@@ -564,10 +673,10 @@ const App = {
     const saved = now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate()) + " " + pad(now.getHours()) + ":" + pad(now.getMinutes());
     const tracks = {};
     for (const t of info.tracks) tracks[t.id] = Object.assign({ name: t.name }, this.mix.tracks[t.id]);
-    const base = { tracks: {}, master: { vol_db: this.base.master_db } };
+    const base = { tracks: {}, master: { vol_db: this.base.master_db, fx: this.base.master_fx || [] } };
     for (const t of info.tracks) base.tracks[t.id] = this.base.tracks[t.id];
-    const d = { format: "scmobile-mix", version: 1, export_id: info.export_id, song: info.song, saved, app: "Sound Craft Mobile " + APP_VERSION,
-                base, tracks, master: { vol_db: this.mix.master_db } };
+    const d = { format: "scmobile-mix", version: 2, export_id: info.export_id, song: info.song, saved, app: "Sound Craft Mobile " + APP_VERSION,
+                base, tracks, master: { vol_db: this.mix.master_db, fx: this.mix.master_fx || [] } };
     const name = info.song + "（外で直したミックス " + (now.getMonth() + 1) + "月" + now.getDate() + "日" +
                  pad(now.getHours()) + "時" + pad(now.getMinutes()) + "分）.json";
     const text = JSON.stringify(d, null, 1);
@@ -630,7 +739,10 @@ const App = {
       if (m.mute && !autoMute) a = false;
       else if (t.kind === "aux") a = !anyAux || m.solo;
       else a = !anySolo || m.solo;
-      return a && (t.out || "master") === "master";
+      if (!a) return false;
+      if (t.kind === "aux" || (t.out || "master") === "master") return true;
+      const liveBus = new Set(T.filter((x) => x.kind === "aux" && x.live && x.input).map((x) => x.input));
+      return liveBus.has(t.out) || (M[t.id].sends || []).some((x) => x.on !== false && liveBus.has(x.bus));
     });
   },
   schedule() {

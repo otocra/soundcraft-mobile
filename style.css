@@ -85,6 +85,24 @@ header { display: flex; align-items: center; gap: 10px; padding: 8px 10px; backg
 .dbody input { width: 100%; font-size: 22px; padding: 8px; border-radius: 8px; border: 1px solid var(--line); background: #050710; color: var(--cyan); }
 .dbtns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .small { font-size: 12px; color: var(--dim); margin: 6px 0; }
+/* 第 2 段階：エフェクト・センドの窓 */
+.fx.live { color: var(--cyan); }
+.dlg.wide { width: min(560px, 94vw); max-height: 86vh; overflow-y: auto; }
+.fxrow { border: 1px solid var(--line); border-radius: 10px; padding: 8px; margin: 8px 0; background: var(--panel2); }
+.fxrow.baked { opacity: .7; }
+.fxhead { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.fxhead .slot { font-weight: 800; color: var(--mag); width: 16px; }
+.fxhead .fxname { flex: 1; font-size: 14px; font-weight: 600; }
+.mini { min-width: 38px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: #0d1226; color: var(--dim); font-family: inherit; }
+.mini.on { color: #0A0D1A; background: var(--cyan); border-color: var(--cyan); }
+.prms { display: flex; flex-direction: column; gap: 2px; }
+.prm { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.prm.locked { opacity: .45; }
+.prm .pl { width: 38%; color: var(--dim); }
+.prm input[type=range] { flex: 1; accent-color: #3DE3D3; }
+.prm select { flex: 1; background: #050710; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px; }
+.prm .pvv { width: 74px; text-align: right; font-family: Consolas, Menlo, monospace; color: var(--cyan); }
+.sechead { margin: 12px 0 4px; font-weight: 700; color: var(--mag); }
 @media (max-width: 600px) {
   header { flex-wrap: wrap; }
   .title { order: 3; flex-basis: 100%; }

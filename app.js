@@ -3,7 +3,7 @@
    曲の音はこの端末の中だけで読み、どこにも送らない。 */
 "use strict";
 
-const APP_VERSION = "1.1";
+const APP_VERSION = "1.2";
 const RN = window.ReactNativeWebView || null;          // Android のアプリの中で動いているとき
 const FADER_TABLE = [[12, 1.0], [6, 0.9], [0, 0.76], [-5, 0.65], [-10, 0.54], [-20, 0.39], [-30, 0.27],
                      [-40, 0.17], [-60, 0.06], [-90, 0.0]];
@@ -315,7 +315,7 @@ const App = {
       const zip = await new ZipReader(blob).open();
       const info = JSON.parse(await zip.text("mix.json"));
       if (info.format !== "scmobile") throw new Error("Sound Craft の「外出用」の zip ではありません");
-      if (info.version > 2) throw new Error("このアプリより新しい形の zip です。アプリを新しくしてください");
+      if (info.version > 3) throw new Error("このアプリより新しい形の zip です。アプリを新しくしてください");
       this.engine.send({ t: "stop" });
       this.scaled = null;
       this.zip = zip; this.info = info;
@@ -350,11 +350,12 @@ const App = {
   },
   stateFromInfo(info) {
     const tracks = {};
-    const fxOf = (list) => (list || []).filter((f) => f.ok).map((f) => ({ ix: f.ix, type: f.type, on: !!f.on, p: JSON.parse(JSON.stringify(f.p || {})) }));
+    const fxOf = (list) => (list || []).filter((f) => f.ok).map((f) => ({ ix: f.ix, type: f.type, on: !!f.on, d: f.d || {}, p: JSON.parse(JSON.stringify(f.p || {})) }));
     for (const t of info.tracks) {
       tracks[t.id] = { vol_db: t.state.vol_db, pan: t.state.pan, mute: !!t.state.mute, solo: !!t.state.solo,
                        sends: (t.state.sends || []).map((x) => ({ bus: x.bus, db: x.db, pre: !!x.pre, on: x.on !== false })),
                        fx: t.live ? fxOf(t.fxlist) : [] };
+      if (t.trim) tracks[t.id].trim = 0;          // 音量の線があるフェーダー：線をまるごと上下にずらす量（dB）
     }
     return { tracks, master_db: info.master.vol_db, master_fx: info.master.live ? fxOf(info.master.fxlist) : [] };
   },
@@ -444,10 +445,11 @@ const App = {
     this.faderEvents(s, null);
     return s;
   },
-  getDb(t) { return t ? this.mix.tracks[t.id].vol_db : this.mix.master_db; },
+  getDb(t) { return t ? (t.trim ? this.mix.tracks[t.id].trim || 0 : this.mix.tracks[t.id].vol_db) : this.mix.master_db; },
   setDb(t, db) {
-    db = Math.max(-90, Math.min(12, Math.round(db * 10) / 10));
-    if (t) this.mix.tracks[t.id].vol_db = db; else this.mix.master_db = db;
+    db = Math.max(t && t.trim ? -30 : -90, Math.min(12, Math.round(db * 10) / 10));
+    if (t && t.trim) this.mix.tracks[t.id].trim = db;
+    else if (t) this.mix.tracks[t.id].vol_db = db; else this.mix.master_db = db;
     this.sendMix();
   },
   faderEvents(s, lock) {
@@ -513,8 +515,9 @@ const App = {
       const m = this.mix.tracks[s.t.id];
       s.m.classList.toggle("on", !!m.mute);
       s.s.classList.toggle("on", !!m.solo);
-      s.cap.style.bottom = (dbToPos(m.vol_db) * 100) + "%";
-      s.dv.textContent = dbText(m.vol_db);
+      const fv = s.t.trim ? (m.trim || 0) : m.vol_db;
+      s.cap.style.bottom = (dbToPos(fv) * 100) + "%";
+      s.dv.textContent = (s.t.trim ? "線 " : "") + dbText(fv);
       const changed = JSON.stringify(m) !== JSON.stringify(this.base.tracks[s.t.id]);
       s.el.classList.toggle("changed", changed);
       s.kdot.style.transform = "rotate(" + (m.pan * 135) + "deg)";
@@ -581,6 +584,7 @@ const App = {
     const defs = (this.info.fxdefs || {})[f.type] || { params: [], choices: {} };
     const box = h("div", { class: "prms" });
     const add = (label, ctrl, val) => box.append(h("div", { class: "prm" }, h("span", { class: "pl" }, label), ctrl, val));
+    if (f.type === "gtr_board" || f.type === "bass_board") box.append(this.boardParams(cur));
     if (f.type === "proeq") {
       const mode = cur.p.mode === "detail" ? "detail" : "simple";
       const key = mode === "detail" ? "d" : "s";
@@ -627,6 +631,36 @@ const App = {
       add(label, rng, val);
     }
     return box;
+  },
+  // ペダルボード：ペダルごとに入／切・つまみ（並びと機種は家で）
+  boardParams(cur) {
+    const P = ((this.info.fxdefs || {})._pedals) || { models: {}, types: {} };
+    const wrap = h("div", { class: "board" });
+    const list = Array.isArray(cur.p.board) ? cur.p.board : [];
+    if (!list.length) wrap.append(h("div", { class: "small" }, "ペダルはありません（並びは家の Sound Craft で）"));
+    list.forEach((ped) => {
+      const md = P.models[ped.model] || { jp: ped.model, knobs: [] };
+      ped.v = ped.v || {};
+      const onb = h("button", { class: "mini" + (ped.on !== false ? " on" : ""), onclick: () => {
+        this.remember(); ped.on = ped.on === false; onb.classList.toggle("on", ped.on); onb.textContent = ped.on ? "入" : "切"; this.sendMix(); this.refreshAll(); } },
+        ped.on !== false ? "入" : "切");
+      wrap.append(h("div", { class: "pedhead" }, h("span", { class: "fxname" }, md.jp + (P.types[md.type] ? "（" + P.types[md.type] + "）" : "")), onb));
+      for (const kn of md.knobs) {
+        const v0 = ped.v[kn.k] !== undefined ? Number(ped.v[kn.k]) : kn.d;
+        if (kn.choices && kn.choices.length) {
+          const sel = h("select", {}, ...kn.choices.map((c, i) => { const o = h("option", { value: String(i) }, c); if (Math.round(v0) === i) o.selected = true; return o; }));
+          sel.addEventListener("change", () => { this.remember(); ped.v[kn.k] = Number(sel.value); this.sendMix(); this.refreshAll(); });
+          wrap.append(h("div", { class: "prm" }, h("span", { class: "pl" }, kn.jp), sel, h("span")));
+          continue;
+        }
+        const val = h("span", { class: "pvv" }, v0.toFixed(1));
+        const rng = h("input", { type: "range", min: "0", max: "100", value: String(Math.round(v0 * 10)) });
+        rng.addEventListener("pointerdown", () => this.remember());
+        rng.addEventListener("input", () => { const v = rng.value / 10; ped.v[kn.k] = v; val.textContent = v.toFixed(1); this.sendMixSoon(); });
+        wrap.append(h("div", { class: "prm" }, h("span", { class: "pl" }, kn.jp), rng, val));
+      }
+    });
+    return wrap;
   },
   sendMixSoon() {
     if (this._sms) return;

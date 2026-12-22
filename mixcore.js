@@ -88,6 +88,7 @@ function MixCoreFactory(G) {
         else if (t.aux) t.audible = !anyAuxSolo || s.solo;
         else t.audible = !anySolo || s.solo;
         t.g = dbToGain(s.vol_db);
+        t.trimG = dbToGain(s.trim || 0);          // 音量の線をずらす量（第 3 段階）
         const pg = panGains(s.pan);
         t.pl = pg[0]; t.pr = pg[1];
         t.gl = t.g * pg[0]; t.gr = t.g * pg[1];
@@ -141,7 +142,7 @@ function MixCoreFactory(G) {
       for (let k = 0; k < n; k++) {
         const tt = start + k;
         let g;
-        if (A.vol) { const r = interpAt(A.vol[0], A.vol[1], tt, hv); g = r[0]; hv = r[1]; } else g = t.g;
+        if (A.vol) { const r = interpAt(A.vol[0], A.vol[1], tt, hv); g = r[0] * (t.trimG || 1); hv = r[1]; } else g = t.g;
         if (A.mute) g *= 1 - stepAt(A.mute[0], A.mute[1], tt);
         let l = t.pl, rr = t.pr;
         if (A.pan) {

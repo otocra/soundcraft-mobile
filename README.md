@@ -1,2 +1,4 @@
-# soundcraft-mobile
-Sound Craft Mobile（外でミックスの続きをするウェブアプリ）
+# Sound Craft Mobile
+
+Sound Craft（自分専用の DAW）のミックスの続きを、外でスマホ・タブレットでするためのウェブアプリです。
+ここに置いてあるのはアプリの仕組みだけです。曲の音・ミックスの値は、使う端末の中だけで読み、どこにも送りません。

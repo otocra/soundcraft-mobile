@@ -1,5 +1,5 @@
 /* 一度開けば電波がなくても使えるように、アプリのファイルを端末に残す（曲は IndexedDB に別に残す） */
-const CACHE = "scmobile-1.3-3";
+const CACHE = "scmobile-1.3-4";
 const FILES = ["./", "index.html", "style.css", "fxcore.js", "mixcore.js", "app.js", "manifest.webmanifest",
                "icon-180.png", "icon-192.png", "icon-512.png"];
 self.addEventListener("install", (e) => {

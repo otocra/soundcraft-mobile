@@ -896,19 +896,104 @@ const App = {
     this.drawOverview(true);
     if (this._ed) this.drawEditor(false);
   },
+  // 曲の地図：さわる＝その場所へ／くり返しの端をつかむ＝端を動かす／「なぞって選ぶ」のあと＝くり返す範囲
   ovEvents() {
     const c = this.el.ov;
-    let down = false;
-    const at = (e) => {
+    let drag = null;
+    const posOf = (e) => { const r = c.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * this.scaled.length; };
+    c.addEventListener("pointerdown", (e) => {
       if (!this.info) return;
-      const r = c.getBoundingClientRect();
-      const f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-      this.seek(f * this.scaled.length);
+      c.setPointerCapture(e.pointerId);
+      const p = posOf(e), L = this.scaled.length, near = c.getBoundingClientRect().width > 0 ? 14 / c.getBoundingClientRect().width * L : 0;
+      if (this._ovPick) { drag = { kind: "pick", p0: p }; this._loopPrev = [p, p]; this.drawOverview(true); return; }
+      if (this.loopOn && this.loopSpan) {
+        const [a, b] = this.loopSpan;
+        if (Math.abs(p - a) <= near) { drag = { kind: "a" }; return; }
+        if (Math.abs(p - b) <= near) { drag = { kind: "b" }; return; }
+      }
+      drag = { kind: "seek" }; this.seek(p);
+    });
+    c.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      const p = posOf(e);
+      if (drag.kind === "seek") this.seek(p);
+      else if (drag.kind === "pick") { this._loopPrev = [Math.min(drag.p0, p), Math.max(drag.p0, p)]; this.drawOverview(true); }
+      else {
+        const s = this.loopSpan.slice(), min = this.engine.ctx.sampleRate * 0.25;
+        if (drag.kind === "a") s[0] = Math.min(p, s[1] - min); else s[1] = Math.max(p, s[0] + min);
+        this.setLoopScaled(s[0], s[1], true);
+      }
+    });
+    const up = () => {
+      if (drag && drag.kind === "pick") {
+        const [a, b] = this._loopPrev || [0, 0];
+        this._ovPick = false; this._loopPrev = null; c.classList.remove("pick"); requestAnimationFrame(() => this.drawOverview());
+        if (b - a > this.engine.ctx.sampleRate * 0.25) { this.setLoopScaled(a, b); this.seek(a); this.toast("この範囲をくり返します（⟲ でやめる・変える）", 2500); }
+        else { this.drawOverview(); this.toast("範囲が短すぎました。もう一度 ⟲ →「地図をなぞって選ぶ」", 2500); }
+      } else if (drag && (drag.kind === "a" || drag.kind === "b")) this.toast("くり返し：" + this.loopText(), 1500);
+      drag = null;
     };
-    c.addEventListener("pointerdown", (e) => { down = true; c.setPointerCapture(e.pointerId); at(e); });
-    c.addEventListener("pointermove", (e) => { if (down) at(e); });
-    c.addEventListener("pointerup", () => { down = false; });
-    c.addEventListener("pointercancel", () => { down = false; });
+    c.addEventListener("pointerup", up); c.addEventListener("pointercancel", up);
+  },
+  // ---- くり返し（⟲ を押すと出る窓）
+  barLen() { const r = this.engine.rate || 1, m = (this.info.meter && this.info.meter[0]) || 4; return 60 / (this.info.bpm || 120) * m * this.info.sr * r; },
+  barOrigin() { return (this.info.bar1 - this.info.t0) * (this.engine.rate || 1); },
+  barStart(p) { const o = this.barOrigin(), L = this.barLen(); return Math.max(0, o + Math.floor((p - o) / L + 1e-6) * L); },
+  loopText() {
+    if (!this.loopSpan) return "曲全体";
+    const r = this.engine.rate || 1, [a, b] = this.loopSpan;
+    return this.timeText(a / r) + "〜" + this.timeText(b / r) + "（" + Math.round((b - a) / this.barLen() * 10) / 10 + " 小節）";
+  },
+  setLoopScaled(a, b, quiet) {
+    const L = this.scaled.length;
+    a = Math.max(0, Math.floor(a)); b = Math.min(L, Math.floor(b));
+    if (b <= a) return;
+    this.loopSpan = [a, b]; this.loopOn = true;
+    this.el.loop.classList.add("on");
+    this.engine.send({ t: "loop", loop: this.loopRange() });
+    if (!quiet) this.drawOverview(); else this.drawOverview(true);
+  },
+  toggleLoop() { this.showLoop(); },
+  showLoop() {
+    if (!this.info) return;
+    const r = this.engine.rate || 1, info = this.info, L = this.scaled.length, bar = this.barLen();
+    const close = () => this.closeDialog();
+    const go = (a, b) => { close(); this.setLoopScaled(a, b); this.seek(a); if (!this.st.playing) this.toggle(); this.toast("くり返し：" + this.loopText(), 2500); };
+    const onoff = h("button", { class: "btn wide" + (this.loopOn ? " hot" : ""), onclick: () => {
+      this.loopOn = !this.loopOn; this.el.loop.classList.toggle("on", this.loopOn);
+      this.engine.send({ t: "loop", loop: this.loopOn ? this.loopRange() : null }); this.drawOverview(); close();
+      this.toast(this.loopOn ? "くり返し：" + this.loopText() : "くり返しをやめました", 2000);
+    } }, this.loopOn ? "くり返しをやめる" : "くり返す（" + this.loopText() + "）");
+    const cur = h("p", { class: "small" }, "今のくり返す範囲：" + this.loopText());
+    // 今の場所から
+    const here = this.barStart(this.st.pos);
+    const fromHere = h("div", { class: "lpbtns" }, h("span", { class: "lplab" }, "今の場所から"),
+      ...[1, 2, 4, 8].map((n) => h("button", { class: "btn", onclick: () => go(here, Math.min(L, here + bar * n)) }, n + " 小節")));
+    // マーカーの区間
+    const mk = (info.markers || []).map((m) => ({ pos: m.pos * r, name: m.name || "マーカー" })).filter((m) => m.pos < L).sort((a, b) => a.pos - b.pos);
+    const secs = h("div", { class: "lpbtns" });
+    if (mk.length) {
+      secs.append(h("span", { class: "lplab" }, "マーカーの区間"));
+      mk.forEach((m, k) => { const end = k + 1 < mk.length ? mk[k + 1].pos : L; if (end - m.pos > 1000) secs.append(h("button", { class: "btn", onclick: () => go(m.pos, end) }, m.name + "（" + this.timeText(m.pos / r) + "〜）")); });
+    }
+    // 端を 1 小節ずつ
+    const nudge = (which, d) => () => {
+      const s = (this.loopSpan || [0, L]).slice(), i = which === "a" ? 0 : 1;
+      s[i] = Math.max(0, Math.min(L, this.barStart(s[i] + bar * 0.5) + d * bar));
+      if (s[1] - s[0] < bar * 0.5) return;
+      this.setLoopScaled(s[0], s[1]); cur.textContent = "今のくり返す範囲：" + this.loopText();
+    };
+    const edges = h("div", {},
+      h("div", { class: "lpbtns" }, h("span", { class: "lplab" }, "始まり"), h("button", { class: "btn", onclick: nudge("a", -1) }, "◀ 1 小節"), h("button", { class: "btn", onclick: nudge("a", 1) }, "1 小節 ▶")),
+      h("div", { class: "lpbtns" }, h("span", { class: "lplab" }, "終わり"), h("button", { class: "btn", onclick: nudge("b", -1) }, "◀ 1 小節"), h("button", { class: "btn", onclick: nudge("b", 1) }, "1 小節 ▶")));
+    const pick = h("button", { class: "btn wide", onclick: () => {
+      close(); this._ovPick = true; this.el.ov.classList.add("pick"); requestAnimationFrame(() => this.drawOverview());
+      this.toast("黄色い枠の帯（曲の地図）を、くり返したい所で左右になぞってください（やめるときは、さわるだけ）", 5000);
+    } }, "曲の地図をなぞって選ぶ");
+    const whole = h("button", { class: "btn", onclick: () => { this.loopSpan = null; close(); if (this.loopOn) this.engine.send({ t: "loop", loop: this.loopRange() }); this.drawOverview(); this.toast("くり返す範囲を曲全体にしました", 2000); } }, "曲全体にする");
+    this.dialog("くり返し", [onoff, cur, fromHere, secs, edges, pick, h("div", { class: "lpbtns" }, whole),
+      h("p", { class: "small" }, "ほかの選び方：トラックの名前 → 編集の画面で波形をなぞって「ここをくり返す」。くり返し中は、曲の地図の水色の枠の端をつかんで動かせます。")]);
+    if (this._dlg) this._dlg.querySelector(".dlg").classList.add("wide");
   },
   drawOverview(fast) {
     const c = this.el.ov;
@@ -943,9 +1028,18 @@ const App = {
       this._ovBg = bg;
     }
     g.drawImage(this._ovBg, 0, 0);
+    const L = this.scaled.length;
+    if (this._loopPrev) {                // なぞっている途中
+      const [a, b] = this._loopPrev, x0 = a / L * W, x1 = b / L * W;
+      g.fillStyle = "rgba(242,210,75,.30)"; g.fillRect(x0, 0, Math.max(2, x1 - x0), H);
+    } else if (this._ovPick) {
+      g.strokeStyle = "#F2D24B"; g.setLineDash([6 * dpr, 4 * dpr]); g.lineWidth = 2 * dpr; g.strokeRect(1, 1, W - 2, H - 2); g.setLineDash([]);
+    }
     if (this.loopOn) {
-      const [a, b] = this.loopRange(), x0 = a / this.scaled.length * W, x1 = b / this.scaled.length * W;
+      const [a, b] = this.loopRange(), x0 = a / L * W, x1 = b / L * W;
+      g.fillStyle = "rgba(61,227,211,.16)"; g.fillRect(x0, 0, Math.max(2, x1 - x0), H);
       g.strokeStyle = "#3DE3D3"; g.lineWidth = 2 * dpr; g.strokeRect(x0 + 1, 1, Math.max(2, x1 - x0 - 2), H - 2);
+      if (this.loopSpan) { g.fillStyle = "#3DE3D3"; g.fillRect(x0, 0, 4 * dpr, H); g.fillRect(x1 - 4 * dpr, 0, 4 * dpr, H); }
     }
     const x = this.st.pos / this.scaled.length * W;
     g.fillStyle = "#3DE3D3";
@@ -1159,31 +1253,56 @@ const App = {
       const span = ed.v1 - ed.v0, c = this.st.pos / (this.engine.rate || 1);
       const mid = c >= ed.v0 && c <= ed.v1 ? c : (ed.v0 + ed.v1) / 2;
       let ns = Math.max(info.sr * 0.5, Math.min(info.length, span * f));
-      ed.v0 = Math.max(0, Math.min(info.length - ns, mid - ns / 2)); ed.v1 = ed.v0 + ns;
+      ed.autoView = false; ed.v0 = Math.max(0, Math.min(info.length - ns, mid - ns / 2)); ed.v1 = ed.v0 + ns;
       this.edScrollSync(); this.drawEditor(true);
     };
     ed.cv = h("canvas", { class: "edcv" });
     ed.scroll = h("input", { type: "range", min: "0", max: "1000", value: "0", class: "edscroll" });
     ed.scroll.addEventListener("input", () => {
-      const span = ed.v1 - ed.v0; ed.v0 = (info.length - span) * ed.scroll.value / 1000; ed.v1 = ed.v0 + span; this.drawEditor(true);
+      ed.autoView = false; const span = ed.v1 - ed.v0; ed.v0 = (info.length - span) * ed.scroll.value / 1000; ed.v1 = ed.v0 + span; this.drawEditor(true);
     });
     ed.info = h("div", { class: "edinfo" }, "");
     ed.act = h("div", { class: "edact" });
     ed.list = h("div", { class: "edlist" });
+    const view = (a, b) => { ed.autoView = false; ed.v0 = a; ed.v1 = b; this.edScrollSync(); this.drawEditor(true); };
+    const trackAll = () => { const [a, b] = this.trackExtent(t); view(a, b); };
     this.closeDialog();
     this._dlg = h("div", { class: "dlgback" },
       h("div", { class: "dlg editor" },
         h("div", { class: "edtop" }, h("span", { class: "edname", style: "color:" + col }, t.name), ...modeBtns.map((x) => x[1]),
           h("span", { class: "edsp" }),
-          h("button", { class: "mini", onclick: () => zoom(0.5) }, "＋"), h("button", { class: "mini", onclick: () => zoom(2) }, "－"),
-          h("button", { class: "mini", onclick: () => { ed.v0 = 0; ed.v1 = info.length; this.edScrollSync(); this.drawEditor(true); } }, "全体"),
-          h("button", { class: "mini", onclick: () => this.toggle() }, "▶／■"),
           h("button", { class: "btn", onclick: () => { this._ed = null; this.closeDialog(); } }, "閉じる")),
+        h("div", { class: "edtop edzoom" },
+          h("button", { class: "mini zb", title: "拡大", onclick: () => zoom(0.5) }, "+"),
+          h("button", { class: "mini zb", title: "縮小", onclick: () => zoom(2) }, "−"),
+          h("button", { class: "mini", title: "このトラックの音がある所を全部", onclick: trackAll }, "トラック全体"),
+          h("button", { class: "mini", title: "曲の頭から終わりまで", onclick: () => view(0, info.length) }, "曲全体"),
+          h("span", { class: "edsp" }),
+          h("button", { class: "mini", onclick: () => this.toggle() }, "▶／■")),
         ed.cv, ed.scroll, ed.info, ed.act, ed.list));
     document.body.append(this._dlg);
+    [ed.v0, ed.v1] = this.trackExtent(t); ed.autoView = true;
+    this.edScrollSync();
     this.edEvents();
     this.edActions();
     requestAnimationFrame(() => this.drawEditor(true));
+  },
+  // トラックの中で音がある所（はじめと終わり、少し余白）
+  trackExtent(t) {
+    const info = this.info, L = info.length, ws = info.wave_step || 2048;
+    let a = -1, b = -1;
+    if (t.wave && t.wave.length) {
+      for (let i = 0; i < t.wave.length; i++) if (t.wave[i] > 6) { if (a < 0) a = i; b = i; }
+      if (a >= 0) { a *= ws; b = (b + 1) * ws; }
+    }
+    if (a < 0) {
+      (t.chunks || []).forEach((x, ci) => { if (x) { if (a < 0) a = ci * info.chunk; b = (ci + 1) * info.chunk; } });
+    }
+    if (a < 0) return [0, L];
+    const pad = Math.max(info.sr * 0.25, (b - a) * 0.02);
+    a = Math.max(0, a - pad); b = Math.min(L, b + pad);
+    if (b - a < info.sr * 0.5) b = Math.min(L, a + info.sr * 0.5);
+    return [a, b];
   },
   // 前の版で書き出した曲（波形の情報がない）：音から波形を作る
   async buildWave(t) {
@@ -1207,7 +1326,10 @@ const App = {
       t.wave = wv;
     } catch (e) { this.toast("波形を読み込めませんでした：" + (e.message || e), 3000); }
     t._waveBusy = false;
-    if (this._ed && this._ed.t === t) { this.edActions(); this.drawEditor(true); }
+    if (this._ed && this._ed.t === t) {
+      if (this._ed.autoView) { [this._ed.v0, this._ed.v1] = this.trackExtent(t); this.edScrollSync(); }
+      this.edActions(); this.drawEditor(true);
+    }
   },
   edScrollSync() {
     const ed = this._ed, L = this.info.length, span = ed.v1 - ed.v0;

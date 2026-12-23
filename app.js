@@ -3,7 +3,7 @@
    曲の音はこの端末の中だけで読み、どこにも送らない。 */
 "use strict";
 
-const APP_VERSION = "1.2";
+const APP_VERSION = "1.3";
 const RN = window.ReactNativeWebView || null;          // Android のアプリの中で動いているとき
 const FADER_TABLE = [[12, 1.0], [6, 0.9], [0, 0.76], [-5, 0.65], [-10, 0.54], [-20, 0.39], [-30, 0.27],
                      [-40, 0.17], [-60, 0.06], [-90, 0.0]];
@@ -273,6 +273,8 @@ const App = {
       h("button", { class: "tbtn", title: "最初へ", onclick: () => this.seek(this.loopOn ? this.loopRange()[0] : 0) }, "⏮"),
       this.el.play = h("button", { class: "tbtn play", title: "再生・停止", onclick: () => this.toggle() }, "▶"),
       this.el.loop = h("button", { class: "tbtn", title: "くり返し", onclick: () => this.toggleLoop() }, "⟲"),
+      h("button", { class: "tbtn", title: "マーカー・メモ", onclick: () => this.showMarkers() }, "◆"),
+      this.el.ab = h("button", { class: "tbtn ab", title: "家の値と聴き比べ", onclick: () => this.toggleAB() }, "A/B"),
       h("div", { class: "clock" }, this.el.bars = h("div", { class: "bars" }, "1| 1| 000"), this.el.time = h("div", { class: "time" }, "0:00.0")),
       this.el.ov = h("canvas", { class: "overview" }));
     this.el.note = h("div", { class: "note" });
@@ -323,6 +325,9 @@ const App = {
       this.base = this.stateFromInfo(info);
       const saved = await DB.get("mix:" + info.export_id).catch(() => null);
       this.mix = saved && saved.mix ? saved.mix : JSON.parse(JSON.stringify(this.base));
+      this.mix.notes = this.mix.notes || [];
+      this.abHome = false; this.loopSpan = null; this._ed = null;
+      if (this.el.ab) { this.el.ab.classList.remove("on"); this.el.ab.textContent = "A/B"; }
       this.hist = (saved && saved.hist) || []; this.redo = [];
       if (!restoring) {
         try { await DB.put("current", { blob, name: info.song, at: Date.now() }); }
@@ -350,19 +355,17 @@ const App = {
   },
   stateFromInfo(info) {
     const tracks = {};
-    const fxOf = (list) => (list || []).filter((f) => f.ok).map((f) => ({ ix: f.ix, type: f.type, on: !!f.on, d: f.d || {}, p: JSON.parse(JSON.stringify(f.p || {})) }));
+    const fxOf = (list) => (list || []).filter((f) => f.ok).map((f) => ({ ix: f.ix, type: f.type, on: !!f.on, name: f.name, d: f.d || {}, p: JSON.parse(JSON.stringify(f.p || {})) }));
     for (const t of info.tracks) {
       tracks[t.id] = { vol_db: t.state.vol_db, pan: t.state.pan, mute: !!t.state.mute, solo: !!t.state.solo,
                        sends: (t.state.sends || []).map((x) => ({ bus: x.bus, db: x.db, pre: !!x.pre, on: x.on !== false })),
                        fx: t.live ? fxOf(t.fxlist) : [] };
       if (t.trim) tracks[t.id].trim = 0;          // 音量の線があるフェーダー：線をまるごと上下にずらす量（dB）
     }
-    return { tracks, master_db: info.master.vol_db, master_fx: info.master.live ? fxOf(info.master.fxlist) : [] };
+    return { tracks, master_db: info.master.vol_db, master_fx: info.master.live ? fxOf(info.master.fxlist) : [], notes: [] };
   },
   sendMix() {
-    const m = { tracks: this.info.tracks.map((t) => this.mix.tracks[t.id]), master_db: this.mix.master_db,
-                master_fx: this.mix.master_fx || [] };
-    this.engine.send({ t: "mix", mix: m });
+    this.engine.send({ t: "mix", mix: this.mixMsg() });
     this.persist();
   },
   persist() {
@@ -373,14 +376,22 @@ const App = {
     }, 400);
   },
   // ---- 取り消し
-  remember() { this.hist.push(JSON.stringify(this.mix)); if (this.hist.length > 200) this.hist.shift(); this.redo = []; },
+  remember() {
+    if (this.abHome) this.toggleAB();      // 直したら、外の値に戻して聴く
+    this.hist.push(JSON.stringify(this.mix)); if (this.hist.length > 200) this.hist.shift(); this.redo = [];
+  },
+  afterUndo() {
+    this._ovBg = null;
+    if (this._ed && this._ed.cv.isConnected) { this.edActions(); this.drawEditor(true); }
+    else if (this._dlg && this._fxNode !== undefined && this._dlg.querySelector(".fxrow, .fxempty")) this.reopenFx();
+  },
   undo() {
     if (!this.hist.length) return this.toast("取り消せるものはありません", 1500);
-    this.redo.push(JSON.stringify(this.mix)); this.mix = JSON.parse(this.hist.pop()); this.sendMix(); this.refreshAll();
+    this.redo.push(JSON.stringify(this.mix)); this.mix = JSON.parse(this.hist.pop()); this.sendMix(); this.refreshAll(); this.afterUndo();
   },
   redoIt() {
     if (!this.redo.length) return;
-    this.hist.push(JSON.stringify(this.mix)); this.mix = JSON.parse(this.redo.pop()); this.sendMix(); this.refreshAll();
+    this.hist.push(JSON.stringify(this.mix)); this.mix = JSON.parse(this.redo.pop()); this.sendMix(); this.refreshAll(); this.afterUndo();
   },
 
   // ---- ミキサーの画面
@@ -408,7 +419,7 @@ const App = {
     const lockF = t.locks && t.locks.fader, lockP = t.locks && t.locks.pan;
     s.el = h("div", { class: "strip" + (t.kind === "aux" ? " aux" : "") },
       h("div", { class: "cbar", style: "background:" + col }),
-      h("div", { class: "name", title: t.name }, t.name),
+      h("div", { class: "name", title: "押すと波形・線の編集", onclick: () => this.openEditor(t) }, t.name),
       s.fxl = h("div", { class: "fx" + (t.live ? " live" : ""), onclick: () => this.showFx(t) },
                t.fx && t.fx.length ? (t.live ? "FX " + t.fx.length + " ✎" : "FX " + t.fx.length) :
                ((t.state.sends || []).length ? "Send ✎" : (t.kind === "aux" ? "Aux" : "—"))),
@@ -445,10 +456,11 @@ const App = {
     this.faderEvents(s, null);
     return s;
   },
-  getDb(t) { return t ? (t.trim ? this.mix.tracks[t.id].trim || 0 : this.mix.tracks[t.id].vol_db) : this.mix.master_db; },
+  getDb(t) { return t ? (this.isTrim(t) ? this.mix.tracks[t.id].trim || 0 : this.mix.tracks[t.id].vol_db) : this.mix.master_db; },
   setDb(t, db) {
-    db = Math.max(t && t.trim ? -30 : -90, Math.min(12, Math.round(db * 10) / 10));
-    if (t && t.trim) this.mix.tracks[t.id].trim = db;
+    const tr = t && this.isTrim(t);
+    db = Math.max(tr ? -30 : -90, Math.min(12, Math.round(db * 10) / 10));
+    if (tr) this.mix.tracks[t.id].trim = db;
     else if (t) this.mix.tracks[t.id].vol_db = db; else this.mix.master_db = db;
     this.sendMix();
   },
@@ -515,9 +527,10 @@ const App = {
       const m = this.mix.tracks[s.t.id];
       s.m.classList.toggle("on", !!m.mute);
       s.s.classList.toggle("on", !!m.solo);
-      const fv = s.t.trim ? (m.trim || 0) : m.vol_db;
+      const tr = this.isTrim(s.t), fv = tr ? (m.trim || 0) : m.vol_db;
       s.cap.style.bottom = (dbToPos(fv) * 100) + "%";
-      s.dv.textContent = (s.t.trim ? "線 " : "") + dbText(fv);
+      s.dv.textContent = (tr ? "線 " : "") + dbText(fv);
+      if (s.t.live && s.t.kind !== "aux") s.fxl.textContent = (m.fx || []).length ? "FX " + m.fx.length + " ✎" : ((s.t.state.sends || []).length ? "Send ✎" : "FX ＋");
       const changed = JSON.stringify(m) !== JSON.stringify(this.base.tracks[s.t.id]);
       s.el.classList.toggle("changed", changed);
       s.kdot.style.transform = "rotate(" + (m.pan * 135) + "deg)";
@@ -540,8 +553,26 @@ const App = {
     const st = t ? this.mix.tracks[t.id] : this.mix;
     const fxs = t ? st.fx : (st.master_fx || (st.master_fx = []));
     const body = [];
-    if (!list.length) body.push(h("p", { class: "small" }, "インサートのエフェクトはありません"));
-    list.forEach((f) => {
+    this._fxNode = t;
+    if (live) {
+      const defs = info.fxdefs || {};
+      if (!fxs.length) body.push(h("p", { class: "small fxempty" }, "インサートのエフェクトはありません。下の「＋ エフェクトを足す」で入れられます"));
+      fxs.forEach((cur, k) => {
+        const row = h("div", { class: "fxrow" });
+        const onb = h("button", { class: "mini" + (cur.on ? " on" : ""), onclick: () => {
+          this.remember(); cur.on = !cur.on; onb.classList.toggle("on", cur.on); onb.textContent = cur.on ? "入" : "切"; this.sendMix(); this.refreshAll(); } }, cur.on ? "入" : "切");
+        row.append(h("div", { class: "fxhead" }, h("span", { class: "slot" }, "ABCDEFGHIJ"[k] || ""),
+          h("span", { class: "fxname" }, cur.name || (defs[cur.type] || {}).name || cur.type),
+          h("button", { class: "mini", title: "上へ", onclick: () => this.fxMove(fxs, k, -1) }, "▲"),
+          h("button", { class: "mini", title: "下へ", onclick: () => this.fxMove(fxs, k, 1) }, "▼"),
+          h("button", { class: "mini", title: "外す", onclick: () => this.fxRemove(fxs, k) }, "✕"), onb));
+        row.append(this.fxParams({ type: cur.type }, cur));
+        body.push(row);
+      });
+      if (fxs.length < 10) body.push(this.addFxSelect(fxs));
+    }
+    if (!live && !list.length) body.push(h("p", { class: "small" }, "インサートのエフェクトはありません"));
+    if (!live) list.forEach((f) => {
       const cur = fxs.find((x) => x.ix === f.ix);
       const row = h("div", { class: "fxrow" + (cur ? "" : " baked") });
       const lab = "ABCDEFGHIJ"[f.ix] || "";
@@ -584,7 +615,7 @@ const App = {
     const defs = (this.info.fxdefs || {})[f.type] || { params: [], choices: {} };
     const box = h("div", { class: "prms" });
     const add = (label, ctrl, val) => box.append(h("div", { class: "prm" }, h("span", { class: "pl" }, label), ctrl, val));
-    if (f.type === "gtr_board" || f.type === "bass_board") box.append(this.boardParams(cur));
+    if (f.type === "gtr_board" || f.type === "bass_board") box.append(this.boardParams(cur, f.type));
     if (f.type === "proeq") {
       const mode = cur.p.mode === "detail" ? "detail" : "simple";
       const key = mode === "detail" ? "d" : "s";
@@ -633,18 +664,19 @@ const App = {
     return box;
   },
   // ペダルボード：ペダルごとに入／切・つまみ（並びと機種は家で）
-  boardParams(cur) {
+  boardParams(cur, kind) {
     const P = ((this.info.fxdefs || {})._pedals) || { models: {}, types: {} };
     const wrap = h("div", { class: "board" });
     const list = Array.isArray(cur.p.board) ? cur.p.board : [];
-    if (!list.length) wrap.append(h("div", { class: "small" }, "ペダルはありません（並びは家の Sound Craft で）"));
-    list.forEach((ped) => {
+    if (!list.length) wrap.append(h("div", { class: "small" }, "ペダルはありません"));
+    list.forEach((ped, k) => {
       const md = P.models[ped.model] || { jp: ped.model, knobs: [] };
       ped.v = ped.v || {};
       const onb = h("button", { class: "mini" + (ped.on !== false ? " on" : ""), onclick: () => {
         this.remember(); ped.on = ped.on === false; onb.classList.toggle("on", ped.on); onb.textContent = ped.on ? "入" : "切"; this.sendMix(); this.refreshAll(); } },
         ped.on !== false ? "入" : "切");
       wrap.append(h("div", { class: "pedhead" }, h("span", { class: "fxname" }, md.jp + (P.types[md.type] ? "（" + P.types[md.type] + "）" : "")), onb));
+      wrap.append(this.pedalOps(cur, kind, ped, k));
       for (const kn of md.knobs) {
         const v0 = ped.v[kn.k] !== undefined ? Number(ped.v[kn.k]) : kn.d;
         if (kn.choices && kn.choices.length) {
@@ -660,6 +692,7 @@ const App = {
         wrap.append(h("div", { class: "prm" }, h("span", { class: "pl" }, kn.jp), rng, val));
       }
     });
+    wrap.append(this.pedalAdd(cur, kind));
     return wrap;
   },
   sendMixSoon() {
@@ -684,6 +717,9 @@ const App = {
       h("div", { class: "small" }, "曲の音・ミックスの値は、この端末の中だけに残します。どこにも送りません。"),
     ];
     if (this.info) items.unshift(h("div", { class: "small" }, "「" + this.info.song + "」 " + this.info.made + " に書き出したもの・トラック " + this.info.tracks.length));
+    if (this.info) items.unshift(
+      h("button", { class: "btn wide", onclick: () => { this.closeDialog(); this.renderWav(); } }, this.loopOn ? "くり返しの範囲を WAV に書き出す" : "今のミックスを WAV に書き出す（曲全体）"),
+      h("button", { class: "btn wide", onclick: () => { this.closeDialog(); this.showMarkers(); } }, "マーカー・メモの一覧"));
     this.dialog("そのほか", items);
   },
   resetMix() {
@@ -710,7 +746,7 @@ const App = {
     const base = { tracks: {}, master: { vol_db: this.base.master_db, fx: this.base.master_fx || [] } };
     for (const t of info.tracks) base.tracks[t.id] = this.base.tracks[t.id];
     const d = { format: "scmobile-mix", version: 2, export_id: info.export_id, song: info.song, saved, app: "Sound Craft Mobile " + APP_VERSION,
-                base, tracks, master: { vol_db: this.mix.master_db, fx: this.mix.master_fx || [] } };
+                t0: info.t0, base, tracks, master: { vol_db: this.mix.master_db, fx: this.mix.master_fx || [] }, notes: this.mix.notes || [] };
     const name = info.song + "（外で直したミックス " + (now.getMonth() + 1) + "月" + now.getDate() + "日" +
                  pad(now.getHours()) + "時" + pad(now.getMinutes()) + "分）.json";
     const text = JSON.stringify(d, null, 1);
@@ -741,7 +777,7 @@ const App = {
     this.engine.send({ t: "seek", pos: p });
     this.schedule();
   },
-  loopRange() { return [0, this.scaled ? this.scaled.length : 0]; },
+  loopRange() { return this.loopSpan || [0, this.scaled ? this.scaled.length : 0]; },
   toggleLoop() {
     this.loopOn = !this.loopOn;
     this.el.loop.classList.toggle("on", this.loopOn);
@@ -858,6 +894,7 @@ const App = {
       if (!s.playing) this.mmeter *= 0.8;
     }
     this.drawOverview(true);
+    if (this._ed) this.drawEditor(false);
   },
   ovEvents() {
     const c = this.el.ov;
@@ -901,13 +938,475 @@ const App = {
         const x = mk.pos / this.info.length * W;
         b.fillRect(x, 0, Math.max(1, dpr), H);
       }
+      b.fillStyle = "#F2D24B";
+      for (const nt of (this.mix && this.mix.notes) || []) b.fillRect(nt.pos / this.info.length * W - dpr, 0, 2 * dpr, H);
       this._ovBg = bg;
     }
     g.drawImage(this._ovBg, 0, 0);
-    if (this.loopOn) { g.strokeStyle = "#3DE3D3"; g.lineWidth = 2 * dpr; g.strokeRect(1, 1, W - 2, H - 2); }
+    if (this.loopOn) {
+      const [a, b] = this.loopRange(), x0 = a / this.scaled.length * W, x1 = b / this.scaled.length * W;
+      g.strokeStyle = "#3DE3D3"; g.lineWidth = 2 * dpr; g.strokeRect(x0 + 1, 1, Math.max(2, x1 - x0 - 2), H - 2);
+    }
     const x = this.st.pos / this.scaled.length * W;
     g.fillStyle = "#3DE3D3";
     g.fillRect(x - dpr, 0, 2 * dpr, H);
+  },
+
+  // ================================================================ 第 4 段階（2026-12-23）：聴き比べ・マーカー・書き出し・メモ・エフェクトの並び・波形と線の編集
+  isTrim(t) { const m = this.mix.tracks[t.id]; return !!(t.trim || (m && m.autoedit && m.autoedit.vol && m.autoedit.vol.length)); },
+  // 家の値（base）と外の値（mix）を切りかえて聴く
+  toggleAB() {
+    if (!this.info) return;
+    this.abHome = !this.abHome;
+    this.el.ab.classList.toggle("on", this.abHome);
+    this.el.ab.textContent = this.abHome ? "家" : "A/B";
+    this.sendMix();
+    this.toast(this.abHome ? "家の値で鳴らしています（もう一度押すと、外で直した値）" : "外で直した値で鳴らしています", 2500);
+  },
+  // マーカー・メモの一覧
+  showMarkers() {
+    if (!this.info) return;
+    const info = this.info, r = this.engine.rate || 1;
+    const all = (info.markers || []).map((m) => ({ pos: m.pos, name: m.name || "マーカー", kind: "mk" }))
+      .concat((this.mix.notes || []).map((n) => ({ pos: n.pos, name: "メモ：" + n.text, kind: "note", note: n })))
+      .sort((a, b) => a.pos - b.pos);
+    const items = [];
+    if (!all.length) items.push(h("p", { class: "small" }, "マーカー・メモはありません（メモは、トラックの名前を押した編集の画面で付けられます）"));
+    all.forEach((m, k) => {
+      const nxt = all.slice(k + 1).find((x) => x.pos > m.pos);
+      const end = nxt ? nxt.pos : info.length;
+      const row = h("div", { class: "mkrow" },
+        h("span", { class: "mkt" }, this.timeText(m.pos)),
+        h("span", { class: "mkn" + (m.kind === "note" ? " note" : "") }, m.name),
+        h("button", { class: "mini", onclick: () => { this.closeDialog(); this.seek(m.pos * r); } }, "ここへ"),
+        h("button", { class: "mini", onclick: () => { this.closeDialog(); this.setLoop(m.pos, end); this.seek(m.pos * r); } }, "くり返す"));
+      if (m.kind === "note") row.append(h("button", { class: "mini", onclick: () => {
+        this.remember(); this.mix.notes = this.mix.notes.filter((x) => x !== m.note); this._ovBg = null; this.persist(); this.showMarkers(); } }, "✕"));
+      items.push(row);
+    });
+    if (this.loopSpan) items.push(h("button", { class: "btn wide", onclick: () => { this.closeDialog(); this.loopSpan = null; if (this.loopOn) this.engine.send({ t: "loop", loop: this.loopRange() }); } }, "くり返す範囲を曲全体に戻す"));
+    this.dialog("マーカー・メモ", items);
+    if (this._dlg) this._dlg.querySelector(".dlg").classList.add("wide");
+  },
+  timeText(p) {
+    const sec = (this.info.t0 + p) / this.info.sr, m = Math.floor(sec / 60), s = sec - m * 60;
+    return m + ":" + (s < 10 ? "0" : "") + s.toFixed(1);
+  },
+  // くり返す範囲（書き出しのサンプル）
+  setLoop(a, b) {
+    const r = this.engine.rate || 1;
+    this.loopSpan = [Math.floor(a * r), Math.floor(b * r)];
+    this.loopOn = true;
+    this.el.loop.classList.add("on");
+    this.engine.send({ t: "loop", loop: this.loopRange() });
+    this._ovBg = null;
+  },
+  addNote(pos, trackId) {
+    const inp = h("textarea", { rows: "3", class: "notein", placeholder: "例：サビのギター、もう少し下げる？" });
+    this.dialog("メモ（" + this.timeText(pos) + "）", [inp, h("p", { class: "small" }, "家の Sound Craft で読み込むと、マーカー「メモ：…」になります")], () => {
+      const text = (inp.value || "").trim();
+      if (!text) return;
+      this.remember();
+      (this.mix.notes = this.mix.notes || []).push({ id: Math.random().toString(16).slice(2, 10), pos: Math.round(pos), track: trackId || null, text });
+      this._ovBg = null; this.persist(); this.toast("メモを付けました", 1500);
+      if (this._ed) this.drawEditor(true);
+    });
+    setTimeout(() => inp.focus(), 50);
+  },
+  // 今のミックスを WAV に（くり返しの範囲があればそこだけ）
+  async renderWav() {
+    if (!this.info || this._rendering) return;
+    const info = this.info, sc = this.scaled, sr = this.engine.ctx.sampleRate;
+    const [p0, p1] = this.loopOn ? this.loopRange() : [0, sc.length];
+    if (p1 <= p0) return;
+    this._rendering = true;
+    try {
+      const core = new MixCore(sr);
+      core.setup({ chunk: sc.chunk, length: sc.length, tracks: sc.tracks, buses: sc.buses || [], master: sc.master });
+      core.setMix(this.mixMsg());
+      core.pos = p0; core.playing = true; core.waiting = false;
+      if (core.resetFx) core.resetFx();
+      const n = p1 - p0, L = new Float32Array(n), R = new Float32Array(n);
+      const c0 = Math.floor(p0 / sc.chunk), c1 = Math.floor((p1 - 1) / sc.chunk);
+      const have = new Set();
+      const load = async (ci) => {
+        if (ci > c1 + 1 || ci >= info.nchunks || have.has(ci)) return;
+        for (let ti = 0; ti < info.tracks.length; ti++) {
+          const t = info.tracks[ti];
+          if (t.chunks[ci]) core.put(ti, ci, await this.decodeChunk(t, ci));
+        }
+        have.add(ci);
+      };
+      let done = 0;
+      for (let ci = c0; ci <= c1; ci++) {
+        await load(ci); await load(ci + 1);
+        core.keep([ci, ci + 1]);
+        for (const k of Array.from(have)) if (k < ci) have.delete(k);
+        const end = Math.min(p1, (ci + 1) * sc.chunk);
+        while (core.pos < end && core.playing) {
+          const m = Math.min(1024, end - core.pos);
+          const l = L.subarray(done, done + m), rr = R.subarray(done, done + m);
+          core.process(l, rr, m);
+          done += m;
+        }
+        this.toast("WAV を作っています… " + Math.round((ci - c0 + 1) / (c1 - c0 + 1) * 100) + "%", 0);
+        await new Promise((ok) => setTimeout(ok, 0));
+      }
+      const blob = wavBlob(L, R, done, sr);
+      const pad = (x) => String(x).padStart(2, "0"), now = new Date();
+      const name = info.song + "（外のミックス " + (now.getMonth() + 1) + "月" + now.getDate() + "日" + pad(now.getHours()) + "時" + pad(now.getMinutes()) + "分）.wav";
+      this.toast("", 1);
+      await saveBlob(name, blob, "audio/wav");
+      this.toast("WAV を作りました（" + (blob.size / 1048576).toFixed(1) + "MB）", 4000);
+    } catch (e) {
+      if (!(e && e.name === "AbortError")) this.toast("WAV を作れませんでした：" + (e.message || e), 5000);
+    } finally { this._rendering = false; }
+  },
+
+  // ---------------------------------------------------------------- エフェクトの並び（足す・外す・並べかえ）
+  fxMove(list, k, d) {
+    const j = k + d;
+    if (j < 0 || j >= list.length) return;
+    this.remember();
+    const x = list[k]; list[k] = list[j]; list[j] = x;
+    this.sendMix(); this.refreshAll(); this.reopenFx();
+  },
+  fxRemove(list, k) {
+    this.remember(); list.splice(k, 1); this.sendMix(); this.refreshAll(); this.reopenFx();
+  },
+  fxAdd(list, type) {
+    const defs = (this.info.fxdefs || {})[type];
+    if (!defs || list.length >= 10) return;
+    this.remember();
+    const p = {};
+    if ((type === "gtr_board" || type === "bass_board") && SCFX.PEDAL_DEFAULT) p.board = JSON.parse(JSON.stringify(SCFX.PEDAL_DEFAULT[type] || []));
+    list.push({ ix: null, type, on: true, name: defs.name, d: JSON.parse(JSON.stringify(defs.defaults || {})), p });
+    this.sendMix(); this.refreshAll(); this.reopenFx(true);
+  },
+  addFxSelect(list) {
+    const defs = this.info.fxdefs || {};
+    const groups = {};
+    for (const [k, d] of Object.entries(defs)) {
+      if (k.startsWith("_")) continue;
+      const g = d.group || "エフェクト";
+      (groups[g] = groups[g] || []).push([k, d.name]);
+    }
+    const sel = h("select", { class: "addfx" }, h("option", { value: "" }, "＋ エフェクトを足す…"),
+      ...Object.entries(groups).map(([g, xs]) => h("optgroup", { label: g }, ...xs.map(([k, n]) => h("option", { value: k }, n)))));
+    sel.addEventListener("change", () => { if (sel.value) this.fxAdd(list, sel.value); });
+    return sel;
+  },
+  reopenFx(toEnd) {
+    const sc = this._dlg ? this._dlg.querySelector(".dlg").scrollTop : 0;
+    this.showFx(this._fxNode);
+    if (this._dlg) { const d = this._dlg.querySelector(".dlg"); d.scrollTop = toEnd ? d.scrollHeight : sc; }
+  },
+  // ペダル：並べかえ・機種・足す・外す
+  pedalOps(cur, kind, ped, k) {
+    const P = ((this.info.fxdefs || {})._pedals) || { models: {}, types: {} };
+    const use = kind === "bass_board" ? "b" : "g";
+    const list = cur.p.board;
+    const same = Object.entries(P.models).filter(([, m]) => m.type === (P.models[ped.model] || {}).type && m.use.includes(use));
+    const sel = h("select", { class: "pedsel" }, ...same.map(([id, m]) => { const o = h("option", { value: id }, m.jp); if (id === ped.model) o.selected = true; return o; }));
+    sel.addEventListener("change", () => {
+      this.remember();
+      ped.model = sel.value; ped.v = {};
+      for (const kn of (P.models[sel.value] || {}).knobs || []) ped.v[kn.k] = kn.d;
+      this.sendMix(); this.reopenFx();
+    });
+    const mv = (d) => { const j = k + d; if (j < 0 || j >= list.length) return; this.remember(); const x = list[k]; list[k] = list[j]; list[j] = x; this.sendMix(); this.reopenFx(); };
+    return h("div", { class: "pedops" }, sel,
+      h("button", { class: "mini", title: "前へ", onclick: () => mv(-1) }, "◀"),
+      h("button", { class: "mini", title: "後ろへ", onclick: () => mv(1) }, "▶"),
+      h("button", { class: "mini", title: "外す", onclick: () => { this.remember(); list.splice(k, 1); this.sendMix(); this.reopenFx(); } }, "✕"));
+  },
+  pedalAdd(cur, kind) {
+    const P = ((this.info.fxdefs || {})._pedals) || { models: {}, types: {} };
+    const use = kind === "bass_board" ? "b" : "g";
+    const byType = {};
+    for (const [id, m] of Object.entries(P.models)) if (m.use.includes(use)) (byType[m.type] = byType[m.type] || []).push([id, m.jp]);
+    const sel = h("select", { class: "addfx" }, h("option", { value: "" }, "＋ ペダルを足す…"),
+      ...Object.entries(byType).map(([ty, xs]) => h("optgroup", { label: P.types[ty] || ty }, ...xs.map(([id, n]) => h("option", { value: id }, n)))));
+    sel.addEventListener("change", () => {
+      const id = sel.value; if (!id) return;
+      const m = P.models[id]; const v = {};
+      for (const kn of m.knobs) v[kn.k] = kn.d;
+      this.remember();
+      (cur.p.board = cur.p.board || []).push({ id: Math.random().toString(16).slice(2, 10), type: m.type, model: id, on: true, v });
+      this.sendMix(); this.reopenFx();
+    });
+    return sel;
+  },
+
+  // ---------------------------------------------------------------- トラックの編集（波形・線）
+  openEditor(t) {
+    if (!this.info) return;
+    const info = this.info;
+    const ed = { t, mode: "range", v0: 0, v1: info.length, sel: null, drag: null, bgKey: "" };
+    this._ed = ed;
+    const col = t.color || COLORS[info.tracks.indexOf(t) % COLORS.length];
+    ed.col = col;
+    const modeBtns = [];
+    const setMode = (k) => { ed.mode = k; modeBtns.forEach(([kk, b]) => b.classList.toggle("on", kk === k)); this.edActions(); this.drawEditor(true); };
+    for (const [k, l] of [["range", "範囲の編集"], ["vol", "音量の線"], ["pan", "PAN の線"]]) {
+      const b = h("button", { class: "mini" + (k === ed.mode ? " on" : ""), onclick: () => setMode(k) }, l);
+      modeBtns.push([k, b]);
+    }
+    if (!t.editable) modeBtns[0][1].title = "このトラックは波形を直せません（MIDI など）";
+    const zoom = (f) => {
+      const span = ed.v1 - ed.v0, c = this.st.pos / (this.engine.rate || 1);
+      const mid = c >= ed.v0 && c <= ed.v1 ? c : (ed.v0 + ed.v1) / 2;
+      let ns = Math.max(info.sr * 0.5, Math.min(info.length, span * f));
+      ed.v0 = Math.max(0, Math.min(info.length - ns, mid - ns / 2)); ed.v1 = ed.v0 + ns;
+      this.edScrollSync(); this.drawEditor(true);
+    };
+    ed.cv = h("canvas", { class: "edcv" });
+    ed.scroll = h("input", { type: "range", min: "0", max: "1000", value: "0", class: "edscroll" });
+    ed.scroll.addEventListener("input", () => {
+      const span = ed.v1 - ed.v0; ed.v0 = (info.length - span) * ed.scroll.value / 1000; ed.v1 = ed.v0 + span; this.drawEditor(true);
+    });
+    ed.info = h("div", { class: "edinfo" }, "");
+    ed.act = h("div", { class: "edact" });
+    ed.list = h("div", { class: "edlist" });
+    this.closeDialog();
+    this._dlg = h("div", { class: "dlgback" },
+      h("div", { class: "dlg editor" },
+        h("div", { class: "edtop" }, h("span", { class: "edname", style: "color:" + col }, t.name), ...modeBtns.map((x) => x[1]),
+          h("span", { class: "edsp" }),
+          h("button", { class: "mini", onclick: () => zoom(0.5) }, "＋"), h("button", { class: "mini", onclick: () => zoom(2) }, "－"),
+          h("button", { class: "mini", onclick: () => { ed.v0 = 0; ed.v1 = info.length; this.edScrollSync(); this.drawEditor(true); } }, "全体"),
+          h("button", { class: "mini", onclick: () => this.toggle() }, "▶／■"),
+          h("button", { class: "btn", onclick: () => { this._ed = null; this.closeDialog(); } }, "閉じる")),
+        ed.cv, ed.scroll, ed.info, ed.act, ed.list));
+    document.body.append(this._dlg);
+    this.edEvents();
+    this.edActions();
+    requestAnimationFrame(() => this.drawEditor(true));
+  },
+  edScrollSync() {
+    const ed = this._ed, L = this.info.length, span = ed.v1 - ed.v0;
+    ed.scroll.value = String(L - span > 0 ? Math.round(ed.v0 / (L - span) * 1000) : 0);
+    ed.scroll.disabled = span >= L;
+  },
+  edLine(param) {      // 今の線（外で直したもの → 家の線）
+    const m = this.mix.tracks[this._ed.t.id];
+    if (m.autoedit && m.autoedit[param]) return m.autoedit[param];
+    return ((this._ed.t.auto_raw || {})[param]) || [];
+  },
+  edSetLine(param, pts) {
+    const m = this.mix.tracks[this._ed.t.id];
+    m.autoedit = m.autoedit || {};
+    m.autoedit[param] = pts.map((q) => [Math.round(q[0]), Math.round(q[1] * 1000) / 1000]).sort((a, b) => a[0] - b[0]);
+  },
+  edActions() {
+    const ed = this._ed, m = this.mix.tracks[ed.t.id], info = this.info;
+    ed.act.innerHTML = ""; ed.list.innerHTML = "";
+    if (ed.mode === "range") {
+      if (!ed.t.editable) { ed.act.append(h("div", { class: "small" }, "このトラック（MIDI・Aux など）は、波形を直せません。線とメモは使えます")); }
+      const sel = ed.sel;
+      const need = (fn) => () => { if (!ed.sel || ed.sel[1] - ed.sel[0] < 32) return this.toast("先に波形の上を左右になぞって、範囲を選んでください", 2500); fn(ed.sel[0], ed.sel[1]); };
+      const add = (op, extra) => need((a, b) => {
+        if (!ed.t.editable) return this.toast("このトラックは波形を直せません", 2000);
+        this.remember(); m.edits = (m.edits || []).concat([Object.assign({ op, a: Math.round(a), b: Math.round(b) }, extra || {})]);
+        this.sendMix(); this.refreshAll(); this.edActions(); this.drawEditor(true);
+      });
+      const gsel = h("select", { class: "gsel" }, ...[-12, -6, -3, -1, 1, 3, 6].map((d) => { const o = h("option", { value: String(d) }, (d > 0 ? "+" : "") + d + " dB"); if (d === -3) o.selected = true; return o; }));
+      ed.act.append(
+        h("button", { class: "btn", onclick: add("silence") }, "消す（無音）"),
+        h("span", { class: "gwrap" }, gsel, h("button", { class: "btn", onclick: () => add("gain", { db: Number(gsel.value) })() }, "音量を変える")),
+        h("button", { class: "btn", onclick: add("fadein") }, "フェードイン"),
+        h("button", { class: "btn", onclick: add("fadeout") }, "フェードアウト"),
+        h("button", { class: "btn", onclick: need((a, b) => { this.setLoop(a, b); this.seek(a * (this.engine.rate || 1)); if (!this.st.playing) this.toggle(); }) }, "ここをくり返す"),
+        h("button", { class: "btn", onclick: () => this.edNote() }, "メモ"));
+      const edits = m.edits || [];
+      const ops = { silence: "消す", gain: "音量", fadein: "フェードイン", fadeout: "フェードアウト" };
+      if (edits.length) ed.list.append(h("div", { class: "sechead" }, "直したところ（家で読み込むと、クリップに入ります）"));
+      edits.forEach((e, k) => ed.list.append(h("div", { class: "mkrow" },
+        h("span", { class: "mkt" }, this.timeText(e.a) + "〜" + this.timeText(e.b)),
+        h("span", { class: "mkn" }, ops[e.op] + (e.op === "gain" ? " " + (e.db > 0 ? "+" : "") + e.db + " dB" : "")),
+        h("button", { class: "mini", onclick: () => { ed.sel = [e.a, e.b]; this.drawEditor(true); } }, "選ぶ"),
+        h("button", { class: "mini", onclick: () => { this.remember(); m.edits = edits.filter((x) => x !== e); this.sendMix(); this.edActions(); this.drawEditor(true); } }, "✕"))));
+      ed.info.textContent = sel ? "選んだ範囲：" + this.timeText(sel[0]) + "〜" + this.timeText(sel[1]) + "（" + ((sel[1] - sel[0]) / info.sr).toFixed(2) + " 秒）"
+                               : "波形の上を左右になぞると範囲を選べます。さわるだけで、その場所へ動きます";
+    } else {
+      const param = ed.mode, pts = this.edLine(param);
+      ed.info.textContent = pts.length ? "点をドラッグで動かす・空いた所をさわると点を足す・点を 2 回さわると消す" : "線がありません。波形の上をさわると線を作ります（今のフェーダー／PAN の値から）";
+      ed.act.append(
+        h("button", { class: "btn", onclick: () => { if (!pts.length) return; this.remember(); this.edSetLine(param, []); this.sendMix(); this.refreshAll(); this.edActions(); this.drawEditor(true); } }, "線を消す"),
+        h("button", { class: "btn", onclick: () => { const mm = this.mix.tracks[ed.t.id]; if (!mm.autoedit || !mm.autoedit[param]) return; this.remember(); delete mm.autoedit[param]; this.sendMix(); this.refreshAll(); this.edActions(); this.drawEditor(true); } }, "家の線に戻す"));
+      if (param === "vol") ed.act.append(h("span", { class: "small" }, "音量の線があるあいだ、ミキサーのフェーダーは「線をまるごとずらす」になります"));
+    }
+  },
+  edX(p) { const ed = this._ed; return (p - ed.v0) / (ed.v1 - ed.v0) * ed.W; },
+  edP(x) { const ed = this._ed; return ed.v0 + x / ed.W * (ed.v1 - ed.v0); },
+  edY(param, v) { const H = this._ed.H; return param === "vol" ? (1 - dbToPos(v)) * H : (1 - (v + 1) / 2) * H; },
+  edV(param, y) {
+    const H = this._ed.H, q = Math.max(0, Math.min(1, 1 - y / H));
+    return param === "vol" ? Math.round(posToDb(q) * 10) / 10 : Math.round((q * 2 - 1) * 100) / 100;
+  },
+  edEvents() {
+    const ed = this._ed, c = ed.cv;
+    let lastTap = { t: 0, i: -1 };
+    const pt = (e) => { const r = c.getBoundingClientRect(), dpr = window.devicePixelRatio || 1; return [(e.clientX - r.left) * dpr, (e.clientY - r.top) * dpr]; };
+    c.addEventListener("pointerdown", (e) => {
+      c.setPointerCapture(e.pointerId);
+      const [x, y] = pt(e), dpr = window.devicePixelRatio || 1;
+      if (ed.mode === "range") { ed.drag = { kind: "sel", x0: x, p0: this.edP(x) }; return; }
+      const param = ed.mode;
+      let pts = this.edLine(param).map((q) => q.slice());
+      let hit = -1, best = 16 * dpr;
+      pts.forEach((q, i) => { const d = Math.hypot(this.edX(q[0]) - x, this.edY(param, q[1]) - y); if (d < best) { best = d; hit = i; } });
+      const now = Date.now();
+      this.remember();
+      if (hit >= 0 && lastTap.i === hit && now - lastTap.t < 380) {
+        pts.splice(hit, 1); this.edSetLine(param, pts); this.sendMix(); this.refreshAll(); this.edActions(); this.drawEditor(true);
+        lastTap = { t: 0, i: -1 }; ed.drag = null; return;
+      }
+      lastTap = { t: now, i: hit };
+      if (hit < 0) {
+        if (!pts.length) {      // 線を作る：今の値で頭と終わりに点
+          const mm = this.mix.tracks[ed.t.id], v0 = param === "vol" ? mm.vol_db : mm.pan;
+          pts = [[0, v0], [this.info.length, v0]];
+        }
+        const np = [Math.round(this.edP(x)), this.edV(param, y)];
+        pts.push(np); pts.sort((a, b) => a[0] - b[0]); hit = pts.indexOf(np);
+      }
+      const hp = pts[hit][0];
+      this.edSetLine(param, pts);
+      const L2 = this.edLine(param); let bi = 0;
+      L2.forEach((q, i) => { if (Math.abs(q[0] - hp) < Math.abs(L2[bi][0] - hp)) bi = i; });
+      ed.drag = { kind: "pt", param, i: bi };
+      this.sendMixSoon(); this.drawEditor(true);
+    });
+    c.addEventListener("pointermove", (e) => {
+      if (!ed.drag) return;
+      const [x, y] = pt(e);
+      if (ed.drag.kind === "sel") {
+        const p = this.edP(x);
+        if (Math.abs(x - ed.drag.x0) > 6) ed.sel = [Math.max(0, Math.min(ed.drag.p0, p)), Math.min(this.info.length, Math.max(ed.drag.p0, p))];
+        this.drawEditor(false); return;
+      }
+      const param = ed.drag.param, pts = this.edLine(param).map((q) => q.slice()), i = ed.drag.i;
+      if (i < 0 || i >= pts.length) return;
+      const lo = i > 0 ? pts[i - 1][0] + 1 : 0, hi = i < pts.length - 1 ? pts[i + 1][0] - 1 : this.info.length;
+      pts[i] = [Math.max(lo, Math.min(hi, Math.round(this.edP(x)))), this.edV(param, y)];
+      this.mix.tracks[ed.t.id].autoedit[param] = pts;
+      ed.info.textContent = (param === "vol" ? dbText(pts[i][1]) + " dB" : panText(pts[i][1])) + "　" + this.timeText(pts[i][0]);
+      this.sendMixSoon(); this.drawEditor(false);
+    });
+    const up = (e) => {
+      if (!ed.drag) return;
+      if (ed.drag.kind === "sel") {
+        if (!ed.sel || Math.abs(pt(e)[0] - ed.drag.x0) <= 6) { ed.sel = null; this.seek(ed.drag.p0 * (this.engine.rate || 1)); }
+        this.edActions();
+      } else { this.persist(); this.refreshAll(); }
+      ed.drag = null; this.drawEditor(true);
+    };
+    c.addEventListener("pointerup", up); c.addEventListener("pointercancel", up);
+  },
+  drawEditor(full) {
+    const ed = this._ed;
+    if (!ed || !ed.cv.isConnected) return;
+    const c = ed.cv, dpr = window.devicePixelRatio || 1, info = this.info, m = this.mix.tracks[ed.t.id];
+    const W = Math.max(100, Math.floor(c.clientWidth * dpr)), H = Math.max(60, Math.floor(c.clientHeight * dpr));
+    if (c.width !== W || c.height !== H) { c.width = W; c.height = H; full = true; }
+    ed.W = W; ed.H = H;
+    const key = [W, H, ed.v0, ed.v1, JSON.stringify(m.edits || []), JSON.stringify(this.mix.notes || [])].join("|");
+    if (full || key !== ed.bgKey || !ed.bg) {
+      ed.bgKey = key;
+      const bg = ed.bg = document.createElement("canvas"); bg.width = W; bg.height = H;
+      const g = bg.getContext("2d");
+      g.fillStyle = "#0B1026"; g.fillRect(0, 0, W, H);
+      // 小節の線
+      const beat = 60 / (info.bpm || 120) * info.sr, bpb = (info.meter && info.meter[0]) || 4, bar = beat * bpb;
+      const o = info.bar1 - info.t0;
+      const step = (ed.v1 - ed.v0) / bar > 64 ? bar * 8 : ((ed.v1 - ed.v0) / bar > 16 ? bar * 4 : bar);
+      g.strokeStyle = "#1A2350"; g.lineWidth = 1;
+      for (let p = o + Math.ceil((ed.v0 - o) / step) * step; p < ed.v1; p += step) { const x = this.edX(p); g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
+      // 波形
+      const wv = ed.t.wave || [], ws = info.wave_step || 2048;
+      g.fillStyle = ed.col; g.globalAlpha = 0.75;
+      const mid = H / 2;
+      for (let x = 0; x < W; x++) {
+        const a = Math.floor(this.edP(x) / ws), b = Math.max(a + 1, Math.floor(this.edP(x + 1) / ws));
+        let v = 0; for (let i = a; i < b && i < wv.length; i++) if (wv[i] > v) v = wv[i];
+        let gmul = 1;
+        const p = this.edP(x + 0.5);
+        for (const e of m.edits || []) if (p >= e.a && p < e.b) {
+          if (e.op === "silence") gmul = 0;
+          else if (e.op === "gain") gmul *= Math.sqrt(Math.pow(10, e.db / 20));
+          else if (e.op === "fadein") gmul *= Math.sqrt(Math.sin((p - e.a) / (e.b - e.a) * Math.PI / 2));
+          else if (e.op === "fadeout") gmul *= Math.sqrt(Math.sin((1 - (p - e.a) / (e.b - e.a)) * Math.PI / 2));
+        }
+        const hh = Math.min(1, v / 255 * gmul) * (H * 0.46);
+        if (hh > 0.3) g.fillRect(x, mid - hh, 1, hh * 2);
+      }
+      g.globalAlpha = 1;
+      // 直したところ
+      const lab = [];      // 同じ所の札は上へずらして重ねない
+      for (const e of m.edits || []) {
+        const x0 = this.edX(e.a), x1 = this.edX(e.b);
+        let row = 0; while (lab.some((q) => q[0] === row && x0 < q[2] && q[1] < x0 + 90 * dpr)) row++;
+        lab.push([row, x0, x0 + 90 * dpr]);
+        g.fillStyle = e.op === "silence" ? "rgba(255,90,90,.18)" : (e.op === "gain" ? "rgba(255,179,71,.14)" : "rgba(181,140,255,.16)");
+        g.fillRect(x0, 0, x1 - x0, H);
+        g.fillStyle = "#FFB347"; g.font = (11 * dpr) + "px sans-serif";
+        g.fillText({ silence: "消す", gain: (e.db > 0 ? "+" : "") + e.db + "dB", fadein: "フェードイン", fadeout: "フェードアウト" }[e.op] || "", x0 + 3 * dpr, H - (6 + 14 * row) * dpr);
+      }
+      // マーカー・メモ
+      g.font = (11 * dpr) + "px sans-serif";
+      for (const mk of info.markers || []) { const x = this.edX(mk.pos); if (x < 0 || x > W) continue; g.fillStyle = "#FF4FA3"; g.fillRect(x, 0, dpr, H); g.fillText(mk.name || "", x + 3 * dpr, 12 * dpr); }
+      for (const nt of this.mix.notes || []) { const x = this.edX(nt.pos); if (x < 0 || x > W) continue; g.fillStyle = "#F2D24B"; g.fillRect(x, 0, dpr, H); g.fillText("✎ " + nt.text.slice(0, 16), x + 3 * dpr, 26 * dpr); }
+    }
+    const g = c.getContext("2d");
+    g.drawImage(ed.bg, 0, 0);
+    if (ed.sel) { const x0 = this.edX(ed.sel[0]), x1 = this.edX(ed.sel[1]); g.fillStyle = "rgba(61,227,211,.18)"; g.fillRect(x0, 0, x1 - x0, H); g.strokeStyle = "#3DE3D3"; g.lineWidth = dpr; g.strokeRect(x0, 0, x1 - x0, H); }
+    // 線
+    for (const param of ["vol", "pan"]) {
+      const pts = this.edLine(param);
+      if (!pts.length) continue;
+      const act = ed.mode === param;
+      g.strokeStyle = param === "vol" ? "#3DE3D3" : "#FF4FA3"; g.globalAlpha = act ? 1 : 0.35; g.lineWidth = (act ? 2 : 1) * dpr;
+      g.beginPath();
+      g.moveTo(0, this.edY(param, pts[0][1]));
+      pts.forEach((q) => g.lineTo(this.edX(q[0]), this.edY(param, q[1])));
+      g.lineTo(W, this.edY(param, pts[pts.length - 1][1]));
+      g.stroke();
+      if (act) { g.fillStyle = g.strokeStyle; pts.forEach((q) => { const x = this.edX(q[0]); if (x < -10 || x > W + 10) return; g.beginPath(); g.arc(x, this.edY(param, q[1]), 5 * dpr, 0, Math.PI * 2); g.fill(); }); }
+      g.globalAlpha = 1;
+    }
+    if (this.loopOn && this.loopSpan) { const r = this.engine.rate || 1, x0 = this.edX(this.loopSpan[0] / r), x1 = this.edX(this.loopSpan[1] / r); g.fillStyle = "#3DE3D3"; g.fillRect(x0, 0, x1 - x0, 3 * dpr); }
+    const x = this.edX(this.st.pos / (this.engine.rate || 1));
+    g.fillStyle = "#FFFFFF"; g.fillRect(x - dpr / 2, 0, dpr * 1.5, H);
+  },
+  edNote() {
+    const ed = this._ed, r = this.engine.rate || 1;
+    const pos = ed.sel ? ed.sel[0] : this.st.pos / r;
+    const inp = h("textarea", { rows: "2", class: "notein", placeholder: "例：サビのギター、もう少し下げる？" });
+    const box = h("div", { class: "notebox" }, h("div", { class: "small" }, this.timeText(pos) + " にメモ（家ではマーカー「メモ：…」になります）"), inp,
+      h("button", { class: "btn hot", onclick: () => {
+        const text = (inp.value || "").trim(); if (!text) return;
+        this.remember();
+        (this.mix.notes = this.mix.notes || []).push({ id: Math.random().toString(16).slice(2, 10), pos: Math.round(pos), track: ed.t.id, text });
+        this._ovBg = null; this.persist(); this.edActions(); this.drawEditor(true); this.toast("メモを付けました", 1500);
+      } }, "メモを付ける"));
+    ed.list.prepend(box);
+    setTimeout(() => inp.focus(), 50);
+  },
+  mixMsg() {
+    const src = this.abHome ? this.base : this.mix, r = this.engine.rate || 1;
+    const tracks = this.info.tracks.map((t) => {
+      const s = Object.assign({}, src.tracks[t.id]);
+      const ae = s.autoedit;
+      if (ae) {
+        s.autoline = {};
+        for (const k of Object.keys(ae)) s.autoline[k] = (ae[k] || []).map(([p, v]) => [p * r, k === "vol" ? (v <= -89.5 ? 0 : Math.pow(10, v / 20)) : v]);
+      }
+      delete s.autoedit;
+      s.edits = (s.edits || []).map((e) => [Math.round(e.a * r), Math.round(e.b * r), e.op, e.db || 0]);
+      return s;
+    });
+    return { tracks, master_db: src.master_db, master_fx: src.master_fx || [] };
   },
 
   // ---- 小さな窓・知らせ
@@ -934,6 +1433,34 @@ const App = {
   closeDialog() { if (this._dlg) { this._dlg.remove(); this._dlg = null; } },
 };
 
+// WAV（16bit・ステレオ）を作る
+function wavBlob(L, R, n, sr) {
+  const buf = new ArrayBuffer(44 + n * 4), v = new DataView(buf);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, "RIFF"); v.setUint32(4, 36 + n * 4, true); w(8, "WAVE"); w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 2, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 4, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true);
+  w(36, "data"); v.setUint32(40, n * 4, true);
+  const q = (x) => Math.max(-32768, Math.min(32767, Math.round(x * 32767)));
+  for (let i = 0, o = 44; i < n; i++, o += 4) { v.setInt16(o, q(L[i]), true); v.setInt16(o + 2, q(R[i]), true); }
+  return new Blob([buf], { type: "audio/wav" });
+}
+// 大きなファイル（WAV）を保存する：Android のアプリには小分けにして渡す
+async function saveBlob(name, blob, mime) {
+  if (RN) {
+    RN.postMessage(JSON.stringify({ type: "bin-start", name, mime }));
+    const step = 3 * 262144;
+    for (let i = 0; i < blob.size; i += step) {
+      const b64 = await new Promise((ok, ng) => { const fr = new FileReader(); fr.onload = () => ok(String(fr.result).split(",")[1] || ""); fr.onerror = ng; fr.readAsDataURL(blob.slice(i, i + step)); });
+      RN.postMessage(JSON.stringify({ type: "bin-part", b64 }));
+    }
+    RN.postMessage(JSON.stringify({ type: "bin-end" }));
+    return;
+  }
+  const file = new File([blob], name, { type: mime });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: name }); return; }
+  const a = h("a", { href: URL.createObjectURL(file), download: name });
+  document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+}
 // ファイルを保存する（Android のアプリ＝アプリに渡す／iPhone＝共有シート／パソコン＝ダウンロード）
 async function saveText(name, text) {
   if (RN) { RN.postMessage(JSON.stringify({ type: "save", name, text })); return; }

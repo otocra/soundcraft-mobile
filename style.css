@@ -190,3 +190,10 @@ header { display: flex; align-items: center; gap: 10px; padding: 8px 10px; backg
 .overview.pick { position: fixed; left: calc(env(safe-area-inset-left, 0px) + 10px); right: calc(env(safe-area-inset-right, 0px) + 10px); width: auto;
   top: calc(var(--sa-top) + 70px); height: 110px; z-index: 20; border-radius: 10px; box-shadow: 0 0 0 9999px rgba(0,0,0,.55), 0 0 18px rgba(242,210,75,.5); }
 .overview.pick { width: calc(100vw - 20px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) !important; max-width: none; flex: none; right: auto; }
+.lpcur { font-weight: 700; color: var(--cyan); margin: 4px 0 6px; }
+.lpbtns .btn.on { background: #3DE3D3; color: #0A0D1A; border-color: #3DE3D3; }
+.pickbar { position: fixed; left: calc(env(safe-area-inset-left, 0px) + 10px); right: calc(env(safe-area-inset-right, 0px) + 10px); top: calc(var(--sa-top) + 190px);
+  z-index: 21; background: var(--panel); border: 1px solid #F2D24B; border-radius: 12px; padding: 10px; box-shadow: 0 0 14px rgba(242,210,75,.4); }
+.pickbar .pbtxt { font-size: 14px; margin-bottom: 8px; }
+.pickbar .pbbtns { display: flex; gap: 8px; justify-content: flex-end; }
+@media (max-height: 560px) { .overview.pick { top: calc(var(--sa-top) + 8px); height: 90px; } .pickbar { top: calc(var(--sa-top) + 110px); } }

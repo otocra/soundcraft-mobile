@@ -62,7 +62,8 @@ function MixCoreFactory(G) {
           }
         }
         const live = !!t.live && FX;
-        return { id: t.id, ch: t.ch, aux: t.kind === "aux", out: t.out || "master", input: t.input || null,
+        return { id: t.id, ch: t.ch, aux: t.kind === "aux", out: t.out || "master", input: t.input || null, auto0: auto && Object.keys(auto).length ? auto : null,
+                 autoKey: "", edits: null, editsKey: "",
                  has: (t.chunks || []).map((c) => !!c), live: !!live, chain: live ? new FX.Chain(this.sr) : null,
                  auto: auto && Object.keys(auto).length ? auto : null, sends: [],
                  audible: true, g: 1, gl: 1, gr: 1, pl: 1, pr: 1, hint: [0, 0] };
@@ -95,6 +96,21 @@ function MixCoreFactory(G) {
         t.sends = (s.sends || []).filter((x) => x.on !== false && x.bus && this.liveAux.has(x.bus))
           .map((x) => ({ bus: x.bus, g: dbToGain(x.db), pre: !!x.pre }));
         if (t.chain) t.chain.set(s.fx || []);
+        // 外で直した線（s.autoline：{vol:[[位置, 倍率]], pan:[[位置, 値]]}。位置は鳴らす周波数のサンプル）
+        const ak = s.autoline ? JSON.stringify(s.autoline) : "";
+        if (ak !== t.autoKey) {
+          t.autoKey = ak;
+          const a = Object.assign({}, t.auto0 || {});
+          if (s.autoline) for (const k of Object.keys(s.autoline)) {
+            const pts = s.autoline[k];
+            if (pts && pts.length) a[k] = [Float64Array.from(pts.map((p) => p[0])), Float64Array.from(pts.map((p) => p[1]))];
+            else delete a[k];
+          }
+          t.auto = Object.keys(a).length ? a : null;
+        }
+        // 波形の編集（s.edits：[[始め, 終わり, 種類, dB]]）
+        const ek = s.edits && s.edits.length ? JSON.stringify(s.edits) : "";
+        if (ek !== t.editsKey) { t.editsKey = ek; t.edits = ek ? s.edits.map((e) => ({ a: e[0], b: e[1], op: e[2], g: dbToGain(e[3] || 0) })) : null; }
       });
       this.master = dbToGain(m.master_db);
       if (this.mchain) this.mchain.set(m.master_fx || []);
@@ -153,6 +169,23 @@ function MixCoreFactory(G) {
         S.l[k] = g * l; S.r[k] = g * rr;
       }
       return S;
+    }
+    // 波形の編集：家のクリップの直し（消す・クリップゲイン・フェード）と同じ倍率を、エフェクトの前の音にかける
+    _edits(t, xl, xr, seg, pos) {
+      for (const e of t.edits) {
+        const k0 = Math.max(0, e.a - pos), k1 = Math.min(seg, e.b - pos);
+        if (k1 <= k0) continue;
+        const L = Math.max(1, e.b - e.a);
+        for (let k = k0; k < k1; k++) {
+          let g;
+          if (e.op === "silence") g = 0;
+          else if (e.op === "gain") g = e.g;
+          else if (e.op === "fadein") g = Math.fround(Math.sin(Math.min(1, (pos + k - e.a) / L) * Math.PI / 2));
+          else if (e.op === "fadeout") g = Math.fround(Math.sin((1 - Math.min(1, (pos + k - e.a) / L)) * Math.PI / 2));
+          else g = 1;
+          xl[k] *= g; xr[k] *= g;
+        }
+      }
     }
     // 1 本分：x（インサートのあと）→ センド（前）→ フェーダー・PAN → センド（あと）→ 出口
     _route(i, t, xl, xr, seg, pos, outL, outR, done, bus) {
@@ -213,7 +246,7 @@ function MixCoreFactory(G) {
           if (!got) {
             if (!(t.chain && !t.chain.empty)) continue;     // 音がない所：響きの残りがあるエフェクトのときだけ計算
             xl.fill(0); xr.fill(0);
-          }
+          } else if (t.edits) this._edits(t, xl, xr, seg, this.pos);
           if (t.chain) t.chain.process(xl, xr, seg);
           this._route(i, t, xl, xr, seg, this.pos, L, R, done, bus);
         }

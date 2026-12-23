@@ -1142,8 +1142,10 @@ const App = {
   openEditor(t) {
     if (!this.info) return;
     const info = this.info;
+    if (t.editable === undefined) t.editable = t.kind !== "aux" && (t.chunks || []).some(Boolean);   // 前の版の書き出し
     const ed = { t, mode: "range", v0: 0, v1: info.length, sel: null, drag: null, bgKey: "" };
     this._ed = ed;
+    if (!(t.wave && t.wave.length)) this.buildWave(t);
     const col = t.color || COLORS[info.tracks.indexOf(t) % COLORS.length];
     ed.col = col;
     const modeBtns = [];
@@ -1182,6 +1184,30 @@ const App = {
     this.edEvents();
     this.edActions();
     requestAnimationFrame(() => this.drawEditor(true));
+  },
+  // 前の版で書き出した曲（波形の情報がない）：音から波形を作る
+  async buildWave(t) {
+    if (t._waveBusy) return;
+    t._waveBusy = true;
+    try {
+      const info = this.info, ws = info.wave_step || 2048, r = this.engine.rate || 1;
+      const wv = new Uint8Array(Math.ceil(info.length / ws) + 1);
+      for (let ci = 0; ci < info.nchunks; ci++) {
+        if (!t.chunks[ci]) continue;
+        const chs = await this.decodeChunk(t, ci), n = chs[0].length, p0 = ci * info.chunk;
+        for (let j = 0; j < n; j++) {
+          let v = Math.abs(chs[0][j]); if (chs[1]) v = Math.max(v, Math.abs(chs[1][j]));
+          const k = Math.floor((p0 + j / r) / ws);
+          const q = Math.min(255, Math.round(Math.sqrt(v) * 255));
+          if (q > wv[k]) wv[k] = q;
+        }
+        if (this._ed && this._ed.t === t) this._ed.info.textContent = "波形を読み込んでいます… " + Math.round((ci + 1) / info.nchunks * 100) + "%";
+        if (ci % 4 === 3) { t.wave = wv; if (this._ed && this._ed.t === t) this.drawEditor(true); }
+      }
+      t.wave = wv;
+    } catch (e) { this.toast("波形を読み込めませんでした：" + (e.message || e), 3000); }
+    t._waveBusy = false;
+    if (this._ed && this._ed.t === t) { this.edActions(); this.drawEditor(true); }
   },
   edScrollSync() {
     const ed = this._ed, L = this.info.length, span = ed.v1 - ed.v0;

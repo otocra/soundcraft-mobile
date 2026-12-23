@@ -926,10 +926,11 @@ const App = {
     });
     const up = () => {
       if (drag && drag.kind === "pick") {
-        const [a, b] = this._loopPrev || [0, 0];
-        this._ovPick = false; this._loopPrev = null; c.classList.remove("pick"); requestAnimationFrame(() => this.drawOverview());
-        if (b - a > this.engine.ctx.sampleRate * 0.25) { this.setLoopScaled(a, b); this.seek(a); this.toast("この範囲をくり返します（⟲ でやめる・変える）", 2500); }
-        else { this.drawOverview(); this.toast("範囲が短すぎました。もう一度 ⟲ →「地図をなぞって選ぶ」", 2500); }
+        const [a, b] = this._loopPrev || [0, 0], ok = b - a > this.engine.ctx.sampleRate * 0.25;
+        if (!ok) this._loopPrev = null;
+        if (this._pickBar) this._pickBar.querySelector(".pbtxt").textContent = ok ? "選んだ範囲：" + this.timeText(a / (this.engine.rate || 1)) + "〜" + this.timeText(b / (this.engine.rate || 1)) + "　よければ「決定」" : "短すぎました。もう一度なぞってください";
+        if (ok) { this.loopSpan = [Math.floor(a), Math.floor(b)]; this.loopOn = true; this.engine.send({ t: "loop", loop: this.loopRange() }); this.seek(a); }
+        this.drawOverview(true);
       } else if (drag && (drag.kind === "a" || drag.kind === "b")) this.toast("くり返し：" + this.loopText(), 1500);
       drag = null;
     };
@@ -954,46 +955,83 @@ const App = {
     if (!quiet) this.drawOverview(); else this.drawOverview(true);
   },
   toggleLoop() { this.showLoop(); },
-  showLoop() {
+  // くり返しの窓：ボタンで「選んでいる範囲」を決め、「決定」で閉じる（まちがえて押しても閉じない）
+  showLoop(draft) {
     if (!this.info) return;
     const r = this.engine.rate || 1, info = this.info, L = this.scaled.length, bar = this.barLen();
-    const close = () => this.closeDialog();
-    const go = (a, b) => { close(); this.setLoopScaled(a, b); this.seek(a); if (!this.st.playing) this.toggle(); this.toast("くり返し：" + this.loopText(), 2500); };
-    const onoff = h("button", { class: "btn wide" + (this.loopOn ? " hot" : ""), onclick: () => {
-      this.loopOn = !this.loopOn; this.el.loop.classList.toggle("on", this.loopOn);
-      this.engine.send({ t: "loop", loop: this.loopOn ? this.loopRange() : null }); this.drawOverview(); close();
-      this.toast(this.loopOn ? "くり返し：" + this.loopText() : "くり返しをやめました", 2000);
-    } }, this.loopOn ? "くり返しをやめる" : "くり返す（" + this.loopText() + "）");
-    const cur = h("p", { class: "small" }, "今のくり返す範囲：" + this.loopText());
-    // 今の場所から
+    const orig = { span: this.loopSpan ? this.loopSpan.slice() : null, on: this.loopOn };
+    let d = draft !== undefined ? draft : (this.loopSpan ? this.loopSpan.slice() : null);
+    const txt = () => d ? this.timeText(d[0] / r) + "〜" + this.timeText(d[1] / r) + "（" + Math.round((d[1] - d[0]) / bar * 10) / 10 + " 小節）" : "曲全体";
+    const cur = h("div", { class: "lpcur" });
+    const preview = () => { this.loopSpan = d ? d.slice() : null; this.loopOn = true; this.el.loop.classList.add("on"); this.engine.send({ t: "loop", loop: this.loopRange() }); this.drawOverview(); };
+    const pickBtns = [];
+    const show = () => { cur.textContent = "選んでいる範囲：" + txt(); };
+    const choose = (a, b, btn) => { d = [Math.max(0, Math.floor(a)), Math.min(L, Math.floor(b))]; pickBtns.forEach((x) => x.classList.remove("on")); if (btn) btn.classList.add("on"); show(); if (this.st.playing) { preview(); this.seek(d[0]); } };
+    const mkBtn = (label, fa) => { const bt = h("button", { class: "btn" }, label); bt.onclick = () => { const [a, b] = fa(); choose(a, b, bt); }; pickBtns.push(bt); return bt; };
     const here = this.barStart(this.st.pos);
     const fromHere = h("div", { class: "lpbtns" }, h("span", { class: "lplab" }, "今の場所から"),
-      ...[1, 2, 4, 8].map((n) => h("button", { class: "btn", onclick: () => go(here, Math.min(L, here + bar * n)) }, n + " 小節")));
-    // マーカーの区間
+      ...[1, 2, 4, 8].map((n) => mkBtn(n + " 小節", () => [here, Math.min(L, here + bar * n)])));
     const mk = (info.markers || []).map((m) => ({ pos: m.pos * r, name: m.name || "マーカー" })).filter((m) => m.pos < L).sort((a, b) => a.pos - b.pos);
     const secs = h("div", { class: "lpbtns" });
     if (mk.length) {
       secs.append(h("span", { class: "lplab" }, "マーカーの区間"));
-      mk.forEach((m, k) => { const end = k + 1 < mk.length ? mk[k + 1].pos : L; if (end - m.pos > 1000) secs.append(h("button", { class: "btn", onclick: () => go(m.pos, end) }, m.name + "（" + this.timeText(m.pos / r) + "〜）")); });
+      mk.forEach((m, k) => { const end = k + 1 < mk.length ? mk[k + 1].pos : L; if (end - m.pos > 1000) secs.append(mkBtn(m.name + "（" + this.timeText(m.pos / r) + "〜）", () => [m.pos, end])); });
     }
-    // 端を 1 小節ずつ
-    const nudge = (which, d) => () => {
-      const s = (this.loopSpan || [0, L]).slice(), i = which === "a" ? 0 : 1;
-      s[i] = Math.max(0, Math.min(L, this.barStart(s[i] + bar * 0.5) + d * bar));
-      if (s[1] - s[0] < bar * 0.5) return;
-      this.setLoopScaled(s[0], s[1]); cur.textContent = "今のくり返す範囲：" + this.loopText();
+    const nudge = (i, dd) => () => {
+      const s2 = (d || [0, L]).slice();
+      s2[i] = Math.max(0, Math.min(L, this.barStart(s2[i] + bar * 0.5) + dd * bar));
+      if (s2[1] - s2[0] < bar * 0.5) return;
+      choose(s2[0], s2[1], null);
     };
     const edges = h("div", {},
-      h("div", { class: "lpbtns" }, h("span", { class: "lplab" }, "始まり"), h("button", { class: "btn", onclick: nudge("a", -1) }, "◀ 1 小節"), h("button", { class: "btn", onclick: nudge("a", 1) }, "1 小節 ▶")),
-      h("div", { class: "lpbtns" }, h("span", { class: "lplab" }, "終わり"), h("button", { class: "btn", onclick: nudge("b", -1) }, "◀ 1 小節"), h("button", { class: "btn", onclick: nudge("b", 1) }, "1 小節 ▶")));
-    const pick = h("button", { class: "btn wide", onclick: () => {
-      close(); this._ovPick = true; this.el.ov.classList.add("pick"); requestAnimationFrame(() => this.drawOverview());
-      this.toast("黄色い枠の帯（曲の地図）を、くり返したい所で左右になぞってください（やめるときは、さわるだけ）", 5000);
-    } }, "曲の地図をなぞって選ぶ");
-    const whole = h("button", { class: "btn", onclick: () => { this.loopSpan = null; close(); if (this.loopOn) this.engine.send({ t: "loop", loop: this.loopRange() }); this.drawOverview(); this.toast("くり返す範囲を曲全体にしました", 2000); } }, "曲全体にする");
-    this.dialog("くり返し", [onoff, cur, fromHere, secs, edges, pick, h("div", { class: "lpbtns" }, whole),
-      h("p", { class: "small" }, "ほかの選び方：トラックの名前 → 編集の画面で波形をなぞって「ここをくり返す」。くり返し中は、曲の地図の水色の枠の端をつかんで動かせます。")]);
-    if (this._dlg) this._dlg.querySelector(".dlg").classList.add("wide");
+      h("div", { class: "lpbtns" }, h("span", { class: "lplab" }, "始まり"), h("button", { class: "btn", onclick: nudge(0, -1) }, "◀ 1 小節"), h("button", { class: "btn", onclick: nudge(0, 1) }, "1 小節 ▶")),
+      h("div", { class: "lpbtns" }, h("span", { class: "lplab" }, "終わり"), h("button", { class: "btn", onclick: nudge(1, -1) }, "◀ 1 小節"), h("button", { class: "btn", onclick: nudge(1, 1) }, "1 小節 ▶")));
+    const restore = () => { this.loopSpan = orig.span; this.loopOn = orig.on; this.el.loop.classList.toggle("on", this.loopOn); this.engine.send({ t: "loop", loop: this.loopOn ? this.loopRange() : null }); this.drawOverview(); };
+    const pick = h("button", { class: "btn wide", onclick: () => { this.closeDialog(); this.startPick(orig); } }, "曲の地図をなぞって選ぶ");
+    const whole = h("button", { class: "btn", onclick: () => { d = null; pickBtns.forEach((x) => x.classList.remove("on")); show(); } }, "曲全体");
+    const listen = h("button", { class: "btn", onclick: () => { preview(); this.seek(d ? d[0] : 0); if (!this.st.playing) this.toggle(); } }, "▶ 試しに聴く");
+    const body = h("div", { class: "dbody" }, cur, fromHere, secs, edges, pick, h("div", { class: "lpbtns" }, whole, listen),
+      h("p", { class: "small" }, "ボタンを押しても、この窓は閉じません。範囲が決まったら「決定」を押してください。くり返し中は、曲の地図の水色の枠の端をつかんで動かせます。"));
+    const btns = h("div", { class: "dbtns" },
+      h("button", { class: "btn", onclick: () => { restore(); this.closeDialog(); } }, "やめる"),
+      h("button", { class: "btn", onclick: () => { this.closeDialog(); this.loopOn = false; this.el.loop.classList.remove("on"); this.engine.send({ t: "loop", loop: null }); this.drawOverview(); this.toast("くり返しをやめました", 2000); } }, "くり返しを切る"),
+      h("button", { class: "btn hot", onclick: () => {
+        this.closeDialog(); this.loopSpan = d ? d.slice() : null; this.loopOn = true; this.el.loop.classList.add("on");
+        this.engine.send({ t: "loop", loop: this.loopRange() }); this.drawOverview(); this.seek(this.loopRange()[0]);
+        if (!this.st.playing) this.toggle(); this.toast("くり返し：" + this.loopText(), 2500);
+      } }, "決定"));
+    this.closeDialog();
+    this._dlg = h("div", { class: "dlgback" }, h("div", { class: "dlg wide" }, h("div", { class: "dtitle" }, "くり返し"), body, btns));   // 外をさわっても閉じない
+    document.body.append(this._dlg);
+    show();
+  },
+  // 地図をなぞって選ぶ：なぞったあとに「決定／やり直す／やめる」
+  startPick(orig) {
+    this._ovPick = true; this._pickOrig = orig; this.el.ov.classList.add("pick");
+    if (this._pickBar) this._pickBar.remove();
+    const bar = this._pickBar = h("div", { class: "pickbar" },
+      h("div", { class: "pbtxt" }, "黄色い枠の帯（曲の地図）を、くり返したい所で左右になぞってください"),
+      h("div", { class: "pbbtns" },
+        h("button", { class: "btn", onclick: () => this.endPick(false) }, "やめる"),
+        h("button", { class: "btn", onclick: () => { this._loopPrev = null; this.drawOverview(true); bar.querySelector(".pbtxt").textContent = "もう一度なぞってください"; } }, "やり直す"),
+        h("button", { class: "btn hot", onclick: () => this.endPick(true) }, "決定")));
+    document.body.append(bar);
+    requestAnimationFrame(() => this.drawOverview());
+  },
+  endPick(ok) {
+    const sel = this._loopPrev;
+    this._ovPick = false; this._loopPrev = null; this.el.ov.classList.remove("pick");
+    if (this._pickBar) { this._pickBar.remove(); this._pickBar = null; }
+    if (ok && sel && sel[1] - sel[0] > this.engine.ctx.sampleRate * 0.25) {
+      this.setLoopScaled(sel[0], sel[1]); this.seek(sel[0]); if (!this.st.playing) this.toggle();
+      this.toast("くり返し：" + this.loopText(), 2500);
+    } else {
+      const o = this._pickOrig || { span: this.loopSpan, on: this.loopOn };
+      this.loopSpan = o.span; this.loopOn = o.on; this.el.loop.classList.toggle("on", this.loopOn);
+      this.engine.send({ t: "loop", loop: this.loopOn ? this.loopRange() : null });
+      if (ok) this.toast("範囲を選んでいませんでした（なぞってから「決定」）", 2500);
+    }
+    requestAnimationFrame(() => this.drawOverview());
   },
   drawOverview(fast) {
     const c = this.el.ov;
